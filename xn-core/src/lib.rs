@@ -24,7 +24,8 @@ pub mod shape;
 pub(crate) mod simd128_conv;
 #[cfg(any(
     all(target_arch = "wasm32", target_feature = "simd128"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "sse4.1")
 ))]
 pub(crate) mod simd_math;
 pub mod streaming;
