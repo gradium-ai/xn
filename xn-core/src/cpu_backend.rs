@@ -2409,9 +2409,24 @@ mod arch {
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    mod imp {
+        use super::{Conv1d, Gemm};
+        pub use crate::simd_math::{softmax_row, unary, unary_inplace};
+        #[inline(always)]
+        pub fn conv1d(_: &mut [f32], _: &[f32], _: &[f32], _: &Conv1d) -> bool {
+            false
+        }
+        #[inline(always)]
+        pub fn gemm(_: &mut [f32], _: &[f32], _: &[f32], _: &Gemm) -> bool {
+            false
+        }
+    }
+
     #[cfg(not(any(
         all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "aarch64", target_feature = "neon")
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse4.1")
     )))]
     mod imp {
         use super::{Conv1d, Gemm};

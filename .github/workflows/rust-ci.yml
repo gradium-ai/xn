@@ -122,6 +122,31 @@ jobs:
           command: clippy
           args: -- -D warnings
 
+  x86-simd:
+    # The SSE4.1 path of `simd_math` only compiles for a target CPU that has SSE4.1, which the
+    # jobs above, with no target-cpu, never set. `madd` is unfused on x86-64-v2, which has no
+    # FMA, and fused on x86-64-v3.
+    name: x86 SIMD tests
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cpu: [x86-64-v2, x86-64-v3]
+    env:
+      RUSTFLAGS: -C target-cpu=${{ matrix.cpu }}
+    steps:
+      - uses: actions/checkout@v2
+      - name: Remove local cargo config
+        shell: bash
+        run: rm -f .cargo/config.toml
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: stable
+          override: true
+      - run: cargo test -p xn --lib -- simd
+      - run: rustup component add clippy
+      - run: cargo clippy -p xn --all-targets -- -D warnings
+
   wasm-test:
     # The simd128 kernels only compile for wasm32; run their tests under wasmtime, which
     # executes wasm32-wasip1 binaries with SIMD and relaxed SIMD. `simd` selects the

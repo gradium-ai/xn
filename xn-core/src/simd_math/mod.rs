@@ -1,5 +1,5 @@
 //! Four-lane `exp` and `erf`, and the ELU, GELU, SiLU, sigmoid and softmax built on them, for
-//! the targets with 128-bit SIMD: wasm `simd128` and aarch64 NEON.
+//! the targets with 128-bit SIMD: wasm `simd128`, aarch64 NEON and x86_64 SSE4.1.
 //!
 //! The scalar `f32::exp` and `libm::erff` cost a call per element, and on wasm32 they are
 //! software routines. `exp` here is a range reduction and a degree-6 polynomial (about 2 ulp);
@@ -12,11 +12,15 @@ use crate::UnaryOp;
 mod neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod simd128;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+mod sse;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 type Lanes = core::arch::aarch64::float32x4_t;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 type Lanes = core::arch::wasm32::v128;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+type Lanes = core::arch::x86_64::__m128;
 type Mask = <Lanes as F32x4>::Mask;
 
 // Cephes `expf`, and Abramowitz-Stegun 7.1.26 for `erf`.
@@ -279,8 +283,9 @@ pub fn unary(dst: &mut [f32], src: &[f32], op: UnaryOp) -> bool {
 /// between that and the clamp take the scalar `f32::exp`.
 ///
 /// A NaN in the row may drop out of the row's max (wasm's `pmax` ignores it, NEON's `max` does
-/// not), but its own lane is still NaN here, so the sum and with it the whole row come out NaN
-/// on every target, as in the scalar softmax.
+/// not, and SSE's `maxps` keeps it only as its second operand), but its own lane is still NaN
+/// here, so the sum and with it the whole row come out NaN on every target, as in the scalar
+/// softmax.
 #[inline(always)]
 fn exp_nonpositive(a: Lanes) -> Lanes {
     let y = exp(a);
@@ -345,7 +350,8 @@ pub fn softmax_row(dst: &mut [f32], src: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     //! On wasm, run under wasmtime: `cargo test -p xn --lib --target wasm32-wasip1 -- simd`
-    //! with `-C target-feature=+simd128,+relaxed-simd`.
+    //! with `-C target-feature=+simd128,+relaxed-simd`. On x86_64, build for a CPU with SSE4.1:
+    //! `RUSTFLAGS="-C target-cpu=x86-64-v2" cargo test -p xn --lib -- simd`.
     use super::*;
 
     fn exp_ref(x: f32) -> f32 {
