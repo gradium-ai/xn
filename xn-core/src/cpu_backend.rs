@@ -2920,15 +2920,21 @@ mod arch {
     )))]
     mod imp {
         use super::{Conv1d, Gemm};
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
         use crate::UnaryOp;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+        pub use crate::simd_math::{softmax_row, unary, unary_inplace};
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
         #[inline(always)]
         pub fn unary_inplace(_: &mut [f32], _: UnaryOp) -> bool {
             false
         }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
         #[inline(always)]
         pub fn unary(_: &mut [f32], _: &[f32], _: UnaryOp) -> bool {
             false
         }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse4.1")))]
         #[inline(always)]
         pub fn softmax_row(_: &mut [f32], _: &[f32]) -> bool {
             false
