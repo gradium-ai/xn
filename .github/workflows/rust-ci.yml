@@ -60,8 +60,9 @@ jobs:
           rustup component add clippy
           cargo clippy -p xn --features kai --all-targets -- -D warnings
 
-  # Generic aarch64 Linux, with no target-cpu, is the only job that builds the NEON fallbacks
-  # used when dotprod is off.
+  # Generic aarch64 Linux, with no target-cpu, is the only job whose build is not given dotprod,
+  # so the only one that chooses the int8 kernels from the CPU it runs on. The runner has
+  # dotprod: the kernels for a CPU without it run in the pass with XN_DOTPROD=0.
   linux-arm64:
     name: Linux arm64
     runs-on: ubuntu-24.04-arm
@@ -78,6 +79,7 @@ jobs:
           toolchain: stable
           override: true
       - run: cargo test -p xn
+      - run: XN_DOTPROD=0 cargo test -p xn
       # The kai feature with gcc and its Linux SME2 check. The runner has no SME2, so the
       # kernels themselves do not run.
       # The crate must carry the kernels it compiles.

@@ -299,6 +299,28 @@ impl Job {
     /// `m * kb` activation blocks and `m * n` floats, and no two concurrent calls may overlap
     /// in `[g0, g1)`.
     unsafe fn run(&self, g0: usize, g1: usize) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if super::neon::dotprod() {
+            // SAFETY: the CPU has the dot product extension.
+            return unsafe { self.run_sdot(g0, g1) };
+        }
+        unsafe { self.run_with::<false>(g0, g1) }
+    }
+
+    /// # Safety
+    /// As [`Self::run`], and the CPU must have the dot product extension.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn run_sdot(&self, g0: usize, g1: usize) {
+        unsafe { self.run_with::<true>(g0, g1) }
+    }
+
+    /// [`Self::run`] with one of the two dot products.
+    ///
+    /// # Safety
+    /// As [`Self::run`]. With `SDOT`, the CPU must have the dot product extension.
+    #[inline(always)]
+    unsafe fn run_with<const SDOT: bool>(&self, g0: usize, g1: usize) {
         let w = self.w as *const BlockQ8_0x4;
         let a = self.a as *const BlockQ8_0;
         let c = self.c as *mut f32;
@@ -307,15 +329,13 @@ impl Job {
             let col = g * NCOLS;
             let mut row = 0;
             while row + MR <= self.m {
-                unsafe {
-                    tile::<MR>(wg, a.add(row * self.kb), self.kb, c.add(row * self.n + col), self.n)
-                };
+                let (a, out) = unsafe { (a.add(row * self.kb), c.add(row * self.n + col)) };
+                unsafe { tile::<MR, SDOT>(wg, a, self.kb, out, self.n) };
                 row += MR;
             }
             while row < self.m {
-                unsafe {
-                    tile::<1>(wg, a.add(row * self.kb), self.kb, c.add(row * self.n + col), self.n)
-                };
+                let (a, out) = unsafe { (a.add(row * self.kb), c.add(row * self.n + col)) };
+                unsafe { tile::<1, SDOT>(wg, a, self.kb, out, self.n) };
                 row += 1;
             }
         }
@@ -341,33 +361,17 @@ unsafe fn load_f16x4(p: *const f16) -> float32x4_t {
     out
 }
 
-/// `acc + dot(a, b)` as a single `sdot`. `vdotq_s32` is nightly-only, matching the treatment in
-/// [`super::neon`].
-#[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+/// `acc + dot(a, b)`, four products to a lane, with `sdot` or with widening multiplies. Lane
+/// `i` must hold the products of bytes `4i..4i + 4` either way, because the tile reads lanes 0
+/// and 1 as one column and lanes 2 and 3 as the next.
+///
+/// # Safety
+/// With `SDOT`, the CPU must have the dot product extension.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
-unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    let mut acc = acc;
-    unsafe {
-        core::arch::asm!(
-            "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
-            acc = inout(vreg) acc,
-            a = in(vreg) a,
-            b = in(vreg) b,
-            options(pure, nomem, nostack),
-        )
-    };
-    acc
-}
-
-/// `sdot` without dotprod. Lane `i` must hold the products of bytes `4i..4i + 4`, because the
-/// tile reads lanes 0 and 1 as one column and lanes 2 and 3 as the next. `vpaddlq_s16` gives
-/// sums of adjacent pairs, so the two halves are combined pairwise, not lane by lane.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(target_feature = "dotprod")))]
-#[inline(always)]
-unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
-    let p0 = unsafe { vmull_s8(vget_low_s8(a), vget_low_s8(b)) };
-    let p1 = unsafe { vmull_s8(vget_high_s8(a), vget_high_s8(b)) };
-    unsafe { vaddq_s32(acc, vpaddq_s32(vpaddlq_s16(p0), vpaddlq_s16(p1))) }
+unsafe fn dot<const SDOT: bool>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    use super::neon::{sdot, widening_dot};
+    unsafe { if SDOT { sdot(acc, a, b) } else { widening_dot(acc, a, b) } }
 }
 
 /// One `RM x NCOLS` output tile.
@@ -379,9 +383,10 @@ unsafe fn sdot(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
 /// # Safety
 /// `w` must address `kb` interleaved blocks, `a` must address `RM * kb` activation blocks with
 /// row stride `kb`, and `out` must address `RM` rows of at least `NCOLS` floats with row stride
-/// `out_stride`.
+/// `out_stride`. With `SDOT`, the CPU must have the dot product extension.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-unsafe fn tile<const RM: usize>(
+#[inline(always)]
+unsafe fn tile<const RM: usize, const SDOT: bool>(
     w: *const BlockQ8_0x4,
     a: *const BlockQ8_0,
     kb: usize,
@@ -409,14 +414,14 @@ unsafe fn tile<const RM: usize>(
 
                 let zero = vdupq_n_s32(0);
                 // ret0 accumulates columns 0,1 in lane pairs; ret1 columns 2,3.
-                let mut ret0 = sdot(zero, b_lo.0, a0);
-                let mut ret1 = sdot(zero, b_lo.1, a0);
-                ret0 = sdot(ret0, b_lo.2, a1);
-                ret1 = sdot(ret1, b_lo.3, a1);
-                ret0 = sdot(ret0, b_hi.0, a2);
-                ret1 = sdot(ret1, b_hi.1, a2);
-                ret0 = sdot(ret0, b_hi.2, a3);
-                ret1 = sdot(ret1, b_hi.3, a3);
+                let mut ret0 = dot::<SDOT>(zero, b_lo.0, a0);
+                let mut ret1 = dot::<SDOT>(zero, b_lo.1, a0);
+                ret0 = dot::<SDOT>(ret0, b_lo.2, a1);
+                ret1 = dot::<SDOT>(ret1, b_lo.3, a1);
+                ret0 = dot::<SDOT>(ret0, b_hi.0, a2);
+                ret1 = dot::<SDOT>(ret1, b_hi.1, a2);
+                ret0 = dot::<SDOT>(ret0, b_hi.2, a3);
+                ret1 = dot::<SDOT>(ret1, b_hi.3, a3);
 
                 // Pairwise-add folds the eight half-sums into one value per column.
                 let ret = vpaddq_s32(ret0, ret1);
@@ -435,7 +440,7 @@ unsafe fn tile<const RM: usize>(
 /// # Safety
 /// Same as the NEON implementation.
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-unsafe fn tile<const RM: usize>(
+unsafe fn tile<const RM: usize, const SDOT: bool>(
     w: *const BlockQ8_0x4,
     a: *const BlockQ8_0,
     kb: usize,
@@ -595,6 +600,43 @@ mod tests {
                 let tol = 1e-3 * w.abs().max(1.0);
                 assert!((g - w).abs() <= tol, "m={m} k={k} n={n} idx={i}: got {g}, want {w}");
             }
+        }
+    }
+
+    /// The tile adds up the same integer products with `sdot` and with widening multiplies, so
+    /// the two builds agree to the bit. Needs a CPU with the dot product extension.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn both_dot_products_give_the_same_bits() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        // One row, a full tile, and a full tile with rows left over.
+        for (m, k, n) in [(1, 768, 64), (4, 128, 16), (7, 96, 12)] {
+            let packed = Q8_0x4::from_q8_0(&weights(n, k), n, k).unwrap();
+            let lhs: Vec<f32> = (0..m * k).map(|i| ((i * 53 % 173) as f32 - 86.0) / 32.0).collect();
+            let lhs = quantize_lhs(m, k, &lhs).unwrap();
+            let run = |sdot: bool| {
+                let mut dst = vec![0f32; m * n];
+                let (w, a, c) = (packed.blocks.as_ptr(), lhs.as_ptr(), dst.as_mut_ptr());
+                let job = Job { w: w as usize, a: a as usize, c: c as usize, m, n, kb: packed.kb };
+                // SAFETY: the operands have the sizes the job states, and the CPU has the dot
+                // product extension, checked above.
+                unsafe {
+                    if sdot {
+                        job.run_sdot(0, n / NCOLS)
+                    } else {
+                        job.run_with::<false>(0, n / NCOLS)
+                    }
+                }
+                dst
+            };
+            let (widening, sdot) = (run(false), run(true));
+            assert!(widening.iter().any(|v| *v != 0.0));
+            assert!(
+                widening.iter().zip(&sdot).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "m={m} k={k} n={n}"
+            );
         }
     }
 
