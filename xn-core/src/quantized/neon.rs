@@ -33,6 +33,30 @@ pub fn dotprod() -> bool {
     false
 }
 
+/// An f16 as an f32, with the `fcvt` every aarch64 CPU has. `half` compiles to that only in a
+/// build that was given `fp16`: in any other it looks the feature up and makes a call, for
+/// every scale of every block.
+#[inline(always)]
+pub(super) fn f16_to_f32(x: half::f16) -> f32 {
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "fp16")))]
+    {
+        let out: f32;
+        // SAFETY: converting between half and single precision is part of the base
+        // architecture; only arithmetic on halves needs `fp16`.
+        unsafe {
+            core::arch::asm!(
+                "fcvt {o:s}, {i:h}",
+                o = lateout(vreg) out,
+                i = in(vreg) x.to_bits(),
+                options(pure, nomem, nostack),
+            )
+        };
+        out
+    }
+    #[cfg(not(all(target_arch = "aarch64", not(target_feature = "fp16"))))]
+    x.to_f32()
+}
+
 /// `acc + dot(a, b)` as one `sdot`: lane `i` of the result adds the products of bytes
 /// `4i..4i + 4`. Rust's `vdotq_s32` intrinsic is nightly-only, so the instruction is written
 /// out. It carries the feature itself, and so does every kernel entry point that reaches it:
@@ -180,7 +204,7 @@ unsafe fn vec_dot_q4_0_q8_0_with<const SDOT: bool>(
             sumv0 = vfmaq_n_f32(
                 sumv0,
                 vcvtq_f32_s32(vaddq_s32(pl0, ph0)),
-                x0.d.to_f32() * y0.d.to_f32(),
+                f16_to_f32(x0.d) * f16_to_f32(y0.d),
             );
         }
         Ok(vaddvq_f32(sumv0))
@@ -214,8 +238,11 @@ unsafe fn vec_dot_q8_0_q8_0_with<const SDOT: bool>(
             let p0 = vdotq_s32::<SDOT>(x0_0, y0_0);
             let p1 = vdotq_s32::<SDOT>(x0_1, y0_1);
 
-            sumv0 =
-                vfmaq_n_f32(sumv0, vcvtq_f32_s32(vaddq_s32(p0, p1)), x0.d.to_f32() * y0.d.to_f32());
+            sumv0 = vfmaq_n_f32(
+                sumv0,
+                vcvtq_f32_s32(vaddq_s32(p0, p1)),
+                f16_to_f32(x0.d) * f16_to_f32(y0.d),
+            );
         }
         Ok(vaddvq_f32(sumv0))
     }
@@ -486,7 +513,7 @@ impl TinyBlasQ0Arm {
                         // so the multiply-add fuses into a single `fmla`
                         // rather than separate `fmul`/`fadd`.
                         let p = vdotq_acc_s32::<SDOT>(vdotq_s32::<SDOT>(a_lo, b_lo), a_hi, b_hi);
-                        let scale = a.d.to_f32() * b.d.to_f32();
+                        let scale = f16_to_f32(a.d) * f16_to_f32(b.d);
                         *cv = vfmaq_n_f32(*cv, vcvtq_f32_s32(p), scale);
                     }
                 }
@@ -546,7 +573,7 @@ unsafe fn vec_dot_q6k_q8k_with<const SDOT: bool>(
         let mone = vdupq_n_u8(3);
 
         for (x, y) in xs.iter().zip(ys.iter()) {
-            let d_all = x.d.to_f32();
+            let d_all = f16_to_f32(x.d);
 
             let mut q6 = x.ql.as_ptr();
             let mut qh = x.qh.as_ptr();
@@ -661,8 +688,8 @@ unsafe fn vec_dot_q5k_q8k_with<const SDOT: bool>(
         let mtwo = vdupq_n_u8(2);
 
         for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = y.d * x.d.to_f32();
-            let dmin = y.d * x.dmin.to_f32();
+            let d = y.d * f16_to_f32(x.d);
+            let dmin = y.d * f16_to_f32(x.dmin);
 
             let q8sums =
                 vpaddq_s16(vld1q_s16(y.bsums.as_ptr()), vld1q_s16(y.bsums.as_ptr().add(8)));
@@ -746,8 +773,8 @@ unsafe fn vec_dot_q4k_q8k_with<const SDOT: bool>(
         let m4b = vdupq_n_u8(0xF);
 
         for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = y.d * x.d.to_f32();
-            let dmin = y.d * x.dmin.to_f32();
+            let d = y.d * f16_to_f32(x.d);
+            let dmin = y.d * f16_to_f32(x.dmin);
 
             let q8sums =
                 vpaddq_s16(vld1q_s16(y.bsums.as_ptr()), vld1q_s16(y.bsums.as_ptr().add(8)));
@@ -827,7 +854,7 @@ unsafe fn vec_dot_q3k_q8k_with<const SDOT: bool>(
         let m2 = vshlq_n_u8(m0, 2);
         let m3 = vshlq_n_u8(m0, 3);
         for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = y.d * x.d.to_f32();
+            let d = y.d * f16_to_f32(x.d);
             let mut q3 = x.qs.as_ptr();
             let qh = x.hmask.as_ptr();
             let mut q8 = y.qs.as_ptr();
@@ -949,8 +976,8 @@ unsafe fn vec_dot_q2k_q8k_with<const SDOT: bool>(
         let m4 = vdupq_n_u8(0xF);
 
         for (x, y) in xs.iter().zip(ys.iter()) {
-            let d = y.d * x.d.to_f32();
-            let dmin = -y.d * x.dmin.to_f32();
+            let d = y.d * f16_to_f32(x.d);
+            let dmin = -y.d * f16_to_f32(x.dmin);
 
             let mut q2 = x.qs.as_ptr();
             let mut q8 = y.qs.as_ptr();
