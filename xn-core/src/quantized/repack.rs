@@ -425,7 +425,7 @@ unsafe fn tile<const RM: usize, const SDOT: bool>(
 
                 // Pairwise-add folds the eight half-sums into one value per column.
                 let ret = vpaddq_s32(ret0, ret1);
-                let ad = vdupq_n_f32(ab.d.to_f32());
+                let ad = vdupq_n_f32(super::neon::f16_to_f32(ab.d));
                 *acc = vfmaq_f32(*acc, vcvtq_f32_s32(ret), vmulq_f32(ad, bd));
             }
         }
