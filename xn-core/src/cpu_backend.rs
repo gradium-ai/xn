@@ -125,9 +125,12 @@ fn gemm_<T: WithDType>(
             let dst_p = dst.as_mut_ptr() as usize;
             let lhs_p = lhs.as_ptr() as usize;
             let rhs_p = rhs.as_ptr() as usize;
-            crate::threadpool::par_units(stripes, |s| {
+            // Static participant-to-stripe mapping (`dispatch`) rather than dynamic `par_units`
+            // so each worker always handles the same slice of a declared parameter and hits its
+            // own thread-local `packed_cache` entry instead of caching all stripes on every thread.
+            crate::threadpool::dispatch(|s, n_part| {
                 let len = if by_rows { m } else { n };
-                let per = len.div_ceil(stripes);
+                let per = len.div_ceil(n_part);
                 let i0 = (s * per).min(len);
                 let i1 = (i0 + per).min(len);
                 if i0 == i1 {
@@ -1101,13 +1104,36 @@ impl crate::Backend for crate::CpuDevice {
     ) -> Result<()> {
         let src = &src[..d * dim_m1];
         let dst = &mut dst[..d * dim_m1];
-        crate::threadpool::par_chunks_zip(dst, dim_m1, src, dim_m1, |_, dst, src| {
-            let sum2 = src.iter().map(|&v| v.to_f32() * v.to_f32()).sum::<f32>();
-            let m = (sum2 / dim_m1 as f32 + eps).sqrt();
-            for ((d, s), alpha) in dst.iter_mut().zip(src.iter()).zip(alpha) {
-                *d = T::from_f32((*s).to_f32() / m * (*alpha).to_f32())
+        let alpha = &alpha[..dim_m1];
+        let norm_row = |dst: &mut [T], src: &[T]| {
+            const LANES: usize = 8;
+            let mut acc = [0f32; LANES];
+            let (chunks, rem) = src.as_chunks::<LANES>();
+            for c in chunks {
+                for l in 0..LANES {
+                    let v = c[l].to_f32();
+                    acc[l] += v * v;
+                }
             }
-        });
+            let mut sum2: f32 = acc.iter().sum();
+            for &v in rem {
+                let x = v.to_f32();
+                sum2 += x * x;
+            }
+            let inv = 1.0 / (sum2 / dim_m1 as f32 + eps).sqrt();
+            for ((d, &s), &a) in dst.iter_mut().zip(src.iter()).zip(alpha) {
+                *d = T::from_f32(s.to_f32() * inv * a.to_f32())
+            }
+        };
+        if use_parallelism(d * dim_m1) {
+            crate::threadpool::par_chunks_zip(dst, dim_m1, src, dim_m1, |_, dst, src| {
+                norm_row(dst, src)
+            });
+        } else {
+            dst.chunks_mut(dim_m1)
+                .zip(src.chunks(dim_m1))
+                .for_each(|(dst, src)| norm_row(dst, src));
+        }
         Ok(())
     }
 
@@ -1125,30 +1151,55 @@ impl crate::Backend for crate::CpuDevice {
         let dst = &mut dst[..d * dim_m1];
         let weight = &weight[..dim_m1];
         let bias = &bias[..dim_m1];
-        crate::threadpool::par_chunks_zip(dst, dim_m1, src, dim_m1, |_, dst, src| {
-            // Compute mean
-            let sum: f32 = src.iter().map(|&v| v.to_f32()).sum();
+        let norm_row = |dst: &mut [T], src: &[T]| {
+            const LANES: usize = 8;
+            let (chunks, rem) = src.as_chunks::<LANES>();
+            // Mean and variance in independent accumulator lanes so LLVM vectorizes both passes.
+            let mut s_acc = [0f32; LANES];
+            for c in chunks {
+                for l in 0..LANES {
+                    s_acc[l] += c[l].to_f32();
+                }
+            }
+            let mut sum: f32 = s_acc.iter().sum();
+            for &v in rem {
+                sum += v.to_f32();
+            }
             let mean = sum / dim_m1 as f32;
 
-            // Compute variance (always uses mean)
-            let var: f32 = src
-                .iter()
-                .map(|&v| {
-                    let diff = v.to_f32() - mean;
-                    diff * diff
-                })
-                .sum::<f32>()
-                / dim_m1 as f32;
-
-            let inv_std = 1.0 / (var + eps).sqrt();
-
-            // Normalize and apply weight/bias
-            for i in 0..dim_m1 {
-                let centered = if remove_mean { src[i].to_f32() - mean } else { src[i].to_f32() };
-                let normalized = centered * inv_std;
-                dst[i] = T::from_f32(normalized * weight[i].to_f32() + bias[i].to_f32());
+            let mut v_acc = [0f32; LANES];
+            for c in chunks {
+                for l in 0..LANES {
+                    let diff = c[l].to_f32() - mean;
+                    v_acc[l] += diff * diff;
+                }
             }
-        });
+            let mut var_sum: f32 = v_acc.iter().sum();
+            for &v in rem {
+                let diff = v.to_f32() - mean;
+                var_sum += diff * diff;
+            }
+            let inv_std = 1.0 / (var_sum / dim_m1 as f32 + eps).sqrt();
+
+            if remove_mean {
+                for (((d, &s), &w), &b) in dst.iter_mut().zip(src).zip(weight).zip(bias) {
+                    *d = T::from_f32((s.to_f32() - mean) * inv_std * w.to_f32() + b.to_f32());
+                }
+            } else {
+                for (((d, &s), &w), &b) in dst.iter_mut().zip(src).zip(weight).zip(bias) {
+                    *d = T::from_f32(s.to_f32() * inv_std * w.to_f32() + b.to_f32());
+                }
+            }
+        };
+        if use_parallelism(d * dim_m1) {
+            crate::threadpool::par_chunks_zip(dst, dim_m1, src, dim_m1, |_, dst, src| {
+                norm_row(dst, src)
+            });
+        } else {
+            dst.chunks_mut(dim_m1)
+                .zip(src.chunks(dim_m1))
+                .for_each(|(dst, src)| norm_row(dst, src));
+        }
         Ok(())
     }
 
@@ -1392,6 +1443,18 @@ impl crate::Backend for crate::CpuDevice {
             // This entry's row of the mask; a batch stride of 0 makes every entry read row 0.
             let mask = mask.map(|(m, m_off, m_bs)| (m, m_off + bi * m_bs));
             let qrow = &q[qo..qo + d];
+            if arch::sdpa_decode_head(
+                out,
+                qrow,
+                &k[kb..kb + (kv - 1) * hd + d],
+                &v[vb..vb + (kv - 1) * hd + d],
+                mask.map(|(m, m_off)| &m[m_off..m_off + kv]),
+                hd,
+                kv,
+                scale,
+            ) {
+                return;
+            }
             let mut acc = [0f32; CPU_SDPA_MAX_HEAD_DIM];
             let acc = &mut acc[..d];
             let mut max = f32::NEG_INFINITY;
@@ -1452,10 +1515,36 @@ impl crate::Backend for crate::CpuDevice {
             }
         };
         let dst = &mut dst[..b * hd];
-        if use_parallelism(b * h * kv * d) {
+        // For short single-batch KV caches (`b == 1 && kv <= 512`), reading `k` and `v` as two
+        // sequential streams across all heads on one thread beats dispatching workers that each
+        // stride by `h * d` across the cache.
+        let parallel = use_parallelism(b * h * kv * d) && (b > 1 || kv > 512);
+        if parallel {
             crate::threadpool::par_chunks_mut(dst, d, |i, o| head(i, o));
         } else {
-            dst.chunks_mut(d).enumerate().for_each(|(i, o)| head(i, o));
+            // Single-threaded path: sweep all `h` heads of each batch entry together so `k` and
+            // `v` (`[kv, h, d]`) are read as two contiguous streams instead of `2 * h` strided
+            // passes.
+            for bi in 0..b {
+                let qo = q_off + bi * hd;
+                let ko = k_off + bi * kv_batch_stride;
+                let vo = v_off + bi * kv_batch_stride;
+                let m = mask.map(|(m, m_off, m_bs)| &m[m_off + bi * m_bs..m_off + bi * m_bs + kv]);
+                let out_b = &mut dst[bi * hd..(bi + 1) * hd];
+                if !arch::sdpa_decode_batch_entry(
+                    out_b,
+                    &q[qo..qo + hd],
+                    &k[ko..ko + kv * hd],
+                    &v[vo..vo + kv * hd],
+                    m,
+                    h,
+                    d,
+                    kv,
+                    scale,
+                ) {
+                    out_b.chunks_mut(d).enumerate().for_each(|(hh, o)| head(bi * h + hh, o));
+                }
+            }
         }
         Ok(())
     }
@@ -1994,11 +2083,47 @@ fn col2im1d<T: WithDTypeF>(
     padding: usize,
     l_out: usize,
 ) {
-    // A block of output rows, (b, c) pairs, starting at row `r0`. The loop runs over input
-    // positions outside and rows inside: col is then read front to back, and a row is added
-    // to again only a block's worth of rows later. With the rows inside, consecutive adds
-    // would each wait on the store of the one before, since their spans overlap.
+    // Fast single-pass path for `k_size == 2 * stride` with no padding (every SEANet upsampling
+    // layer): each interior output position is the sum of exactly two taps, so every element of
+    // `dst` is written once with no zero-fill and no read-modify-write.
+    let two_tap = l_in > 0 && padding == 0 && k_size == 2 * stride && l_out == (l_in + 1) * stride;
     let accumulate = |r0: usize, dst: &mut [T]| {
+        if two_tap {
+            let rows = dst.len() / l_out;
+            let mut done = 0;
+            while done < rows {
+                let (b_i, c_i) = ((r0 + done) / c_out, (r0 + done) % c_out);
+                let n = (c_out - c_i).min(rows - done);
+                let block = &mut dst[done * l_out..(done + n) * l_out];
+                let step_stride = c_out * k_size;
+                let base0 = (b_i * l_in * c_out + c_i) * k_size;
+                // First `stride` outputs: first half of l_in_i = 0.
+                for (ci_off, row) in block.chunks_exact_mut(l_out).enumerate() {
+                    let p = base0 + ci_off * k_size;
+                    row[..stride].copy_from_slice(&col[p..p + stride]);
+                }
+                // Interior `(l_in - 1) * stride` outputs: second half of `l` + first half of `l + 1`.
+                for l in 0..l_in - 1 {
+                    let o = (l + 1) * stride;
+                    let b_cur = base0 + l * step_stride;
+                    let b_nxt = b_cur + step_stride;
+                    for (ci_off, row) in block.chunks_exact_mut(l_out).enumerate() {
+                        let a = &col[b_cur + ci_off * k_size + stride..][..stride];
+                        let b = &col[b_nxt + ci_off * k_size..][..stride];
+                        add_into(&mut row[o..o + stride], a, b);
+                    }
+                }
+                // Final `stride` outputs: second half of `l_in - 1`.
+                let b_last = base0 + (l_in - 1) * step_stride;
+                let o_last = l_in * stride;
+                for (ci_off, row) in block.chunks_exact_mut(l_out).enumerate() {
+                    let p = b_last + ci_off * k_size + stride;
+                    row[o_last..o_last + stride].copy_from_slice(&col[p..p + stride]);
+                }
+                done += n;
+            }
+            return;
+        }
         dst.fill(T::zero());
         let rows = dst.len() / l_out;
         let mut done = 0;
@@ -2035,6 +2160,21 @@ fn col2im1d<T: WithDTypeF>(
         });
     } else if rows > 0 {
         accumulate(0, dst);
+    }
+}
+
+#[inline(always)]
+fn add_into<T: WithDType>(dst: &mut [T], a: &[T], b: &[T]) {
+    let (dst4, dst_tail) = dst.as_chunks_mut::<4>();
+    let (a4, a_tail) = a.as_chunks::<4>();
+    let (b4, b_tail) = b.as_chunks::<4>();
+    for ((d, x), y) in dst4.iter_mut().zip(a4).zip(b4) {
+        for i in 0..4 {
+            d[i] = x[i] + y[i];
+        }
+    }
+    for ((d, x), y) in dst_tail.iter_mut().zip(a_tail).zip(b_tail) {
+        *d = *x + *y;
     }
 }
 
@@ -2175,65 +2315,123 @@ fn broadcast_binary_op<T: WithDType>(
 ) -> Result<()> {
     let lhs_no_zero = lhs_strides.iter().all(|&s| s > 0);
     let rhs_no_zero = rhs_strides.iter().all(|&s| s > 0);
+    let total_elems: usize = dst_shape.iter().product();
+    if total_elems == 0 {
+        return Ok(());
+    }
+    let dst = &mut dst[..total_elems];
 
     if lhs_no_zero && rhs_no_zero {
         apply_binary(dst, lhs, rhs, &op);
         return Ok(());
     }
-    if lhs_no_zero && rhs_strides == [0, 1] {
-        for idx0 in 0..dst_shape[0] {
-            for (idx1, rhs) in rhs.iter().enumerate().take(dst_shape[1]) {
-                let dst_idx = idx0 * dst_shape[1] + idx1;
-                let lhs_idx = idx0 * lhs_strides[0] + idx1;
-                dst[dst_idx] = op(lhs[lhs_idx], *rhs);
+
+    // Check if `strides` is zeros on `0..split` and contiguous (matching `dst_shape`) on
+    // `split..rank`, returning the contiguous trailing block length `inner`. Covers `[..., C] op
+    // [C]` (linear biases, LayerScale) and `[B, H, Q, K] op [1, 1, Q, K]` (attention masks).
+    let trailing_contig = |strides: &[usize]| -> Option<usize> {
+        let rank = dst_shape.len();
+        let mut expected = 1usize;
+        let mut split = rank;
+        for d in (0..rank).rev() {
+            if strides[d] == expected {
+                expected *= dst_shape[d];
+                split = d;
+            } else {
+                break;
             }
         }
-        return Ok(());
-    }
-    if lhs_no_zero && rhs_strides == [1, 0] {
-        for (idx0, rhs) in rhs.iter().enumerate().take(dst_shape[0]) {
-            for idx1 in 0..dst_shape[1] {
-                let dst_idx = idx0 * dst_shape[1] + idx1;
-                let lhs_idx = idx0 * lhs_strides[0] + idx1;
-                dst[dst_idx] = op(lhs[lhs_idx], *rhs);
+        if split < rank && strides[..split].iter().all(|&s| s == 0) { Some(expected) } else { None }
+    };
+
+    if lhs_no_zero {
+        if let Some(inner) = trailing_contig(rhs_strides) {
+            let rhs = &rhs[..inner];
+            for (d_chunk, l_chunk) in dst.chunks_exact_mut(inner).zip(lhs.chunks_exact(inner)) {
+                for ((d, &l), &r) in d_chunk.iter_mut().zip(l_chunk).zip(rhs) {
+                    *d = op(l, r);
+                }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
-    if rhs_no_zero && lhs_strides == [0, 1] {
-        for idx0 in 0..dst_shape[0] {
-            for (idx1, lhs) in lhs.iter().enumerate().take(dst_shape[1]) {
-                let dst_idx = idx0 * dst_shape[1] + idx1;
-                let rhs_idx = idx0 * rhs_strides[0] + idx1;
-                dst[dst_idx] = op(*lhs, rhs[rhs_idx]);
+        // Channel bias `[B, C, L] op [1, C, 1]` (every Conv1d / ConvTranspose1d bias) and
+        // `[C, L] op [C, 1]`.
+        if dst_shape.len() == 3 && rhs_strides == [0, 1, 0] {
+            let (b, c, l) = (dst_shape[0], dst_shape[1], dst_shape[2]);
+            let rhs = &rhs[..c];
+            for bi in 0..b {
+                let base = bi * c * l;
+                for (ci, &rv) in rhs.iter().enumerate() {
+                    let off = base + ci * l;
+                    for (d, &lv) in dst[off..off + l].iter_mut().zip(&lhs[off..off + l]) {
+                        *d = op(lv, rv);
+                    }
+                }
             }
+            return Ok(());
         }
-        return Ok(());
-    }
-    if rhs_no_zero && lhs_strides == [1, 0] {
-        for (idx0, lhs) in lhs.iter().enumerate().take(dst_shape[0]) {
-            for idx1 in 0..dst_shape[1] {
-                let dst_idx = idx0 * dst_shape[1] + idx1;
-                let rhs_idx = idx0 * rhs_strides[0] + idx1;
-                dst[dst_idx] = op(*lhs, rhs[rhs_idx]);
+        if dst_shape.len() == 2 && rhs_strides == [1, 0] {
+            let (c, l) = (dst_shape[0], dst_shape[1]);
+            for (ci, &rv) in rhs[..c].iter().enumerate() {
+                let off = ci * l;
+                for (d, &lv) in dst[off..off + l].iter_mut().zip(&lhs[off..off + l]) {
+                    *d = op(lv, rv);
+                }
             }
+            return Ok(());
         }
-        return Ok(());
     }
 
-    let total_elems: usize = dst_shape.iter().product();
+    if rhs_no_zero {
+        if let Some(inner) = trailing_contig(lhs_strides) {
+            let lhs = &lhs[..inner];
+            for (d_chunk, r_chunk) in dst.chunks_exact_mut(inner).zip(rhs.chunks_exact(inner)) {
+                for ((d, &l), &r) in d_chunk.iter_mut().zip(lhs).zip(r_chunk) {
+                    *d = op(l, r);
+                }
+            }
+            return Ok(());
+        }
+        if dst_shape.len() == 3 && lhs_strides == [0, 1, 0] {
+            let (b, c, l) = (dst_shape[0], dst_shape[1], dst_shape[2]);
+            let lhs = &lhs[..c];
+            for bi in 0..b {
+                let base = bi * c * l;
+                for (ci, &lv) in lhs.iter().enumerate() {
+                    let off = base + ci * l;
+                    for (d, &rv) in dst[off..off + l].iter_mut().zip(&rhs[off..off + l]) {
+                        *d = op(lv, rv);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if dst_shape.len() == 2 && lhs_strides == [1, 0] {
+            let (c, l) = (dst_shape[0], dst_shape[1]);
+            for (ci, &lv) in lhs[..c].iter().enumerate() {
+                let off = ci * l;
+                for (d, &rv) in dst[off..off + l].iter_mut().zip(&rhs[off..off + l]) {
+                    *d = op(lv, rv);
+                }
+            }
+            return Ok(());
+        }
+    }
+
     let rank = dst_shape.len();
+    let mut dst_strides = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        dst_strides[d] = dst_strides[d + 1] * dst_shape[d + 1];
+    }
 
-    for (dst_idx, dst) in dst.iter_mut().enumerate().take(total_elems) {
-        // Convert linear index to multi-dimensional indices
+    for (dst_idx, dst) in dst.iter_mut().enumerate() {
         let mut remaining = dst_idx;
         let mut lhs_idx = 0usize;
         let mut rhs_idx = 0usize;
 
         for d in 0..rank {
-            let stride: usize = dst_shape[d + 1..].iter().product::<usize>().max(1);
-            let coord = remaining / stride;
-            remaining %= stride;
+            let coord = remaining / dst_strides[d];
+            remaining %= dst_strides[d];
 
             lhs_idx += coord * lhs_strides[d];
             rhs_idx += coord * rhs_strides[d];
@@ -2338,6 +2536,36 @@ mod arch {
             }
             true
         }
+
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        pub fn sdpa_decode_head(
+            _: &mut [f32],
+            _: &[f32],
+            _: &[f32],
+            _: &[f32],
+            _: Option<&[f32]>,
+            _: usize,
+            _: usize,
+            _: f32,
+        ) -> bool {
+            false
+        }
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        pub fn sdpa_decode_batch_entry(
+            _: &mut [f32],
+            _: &[f32],
+            _: &[f32],
+            _: &[f32],
+            _: Option<&[f32]>,
+            _: usize,
+            _: usize,
+            _: usize,
+            _: f32,
+        ) -> bool {
+            false
+        }
     }
 
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -2352,6 +2580,12 @@ mod arch {
             let span = (s.kernel_size.max(1) - 1) * s.dilation;
             let fits = s.out_length == 0 || s.out_length - 1 + span < s.length;
             if s.groups != 1 || s.stride != 1 || s.padding != 0 || s.kernel_size == 0 || !fits {
+                return false;
+            }
+            // Pointwise (`k == 1`) convolutions skip im2col completely (`col = src`), so xn-gemm's
+            // cached packed microkernel beats the direct kernel once there are more than a few
+            // output channels.
+            if s.kernel_size == 1 && s.out_channels > 4 {
                 return false;
             }
             if !k::takes(s.in_channels, s.out_channels, s.length, s.out_length) {
@@ -2393,10 +2627,19 @@ mod arch {
             ) {
                 return true;
             }
-            const MAX_ROWS: usize = 64;
+            // When the weight is a declared model parameter, xn-gemm caches its packed copy across
+            // calls, so its packed microkernel wins much earlier (from ~8 rows up, e.g. Mimi's
+            // 16-row transformer frames) than when it would have to pack both operands per call.
+            let max_rows = if !gemm::packed_cache::constant().is_empty()
+                && gemm::packed_cache::budget_bytes() > 0
+            {
+                7
+            } else {
+                64
+            };
             let (((dst_cs, dst_rs), (lhs_cs, lhs_rs)), (rhs_cs, rhs_rs)) = ((g.dst, g.lhs), g.rhs);
             let dense = dst_rs == g.n || g.m <= 1;
-            if lhs_cs != 1 || dst_cs != 1 || rhs_rs != 1 || !dense || g.m > MAX_ROWS {
+            if lhs_cs != 1 || dst_cs != 1 || rhs_rs != 1 || !dense || g.m > max_rows {
                 return false;
             }
             let batch =
@@ -2405,6 +2648,37 @@ mod arch {
             crate::neon_gemm::gemm_dot_batched(
                 dst, dst_rs, lhs, lhs_rs, rhs, rhs_cs, m, n, kk, batch,
             );
+            true
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn sdpa_decode_head(
+            out: &mut [f32],
+            q: &[f32],
+            k: &[f32],
+            v: &[f32],
+            mask: Option<&[f32]>,
+            hd: usize,
+            kv: usize,
+            scale: f32,
+        ) -> bool {
+            crate::neon_gemm::sdpa_decode_head(out, q, k, v, mask, hd, kv, scale);
+            true
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn sdpa_decode_batch_entry(
+            out: &mut [f32],
+            q: &[f32],
+            k: &[f32],
+            v: &[f32],
+            mask: Option<&[f32]>,
+            h: usize,
+            d: usize,
+            kv: usize,
+            scale: f32,
+        ) -> bool {
+            crate::neon_gemm::sdpa_decode_batch_entry(out, q, k, v, mask, h, d, kv, scale);
             true
         }
     }
@@ -2436,6 +2710,35 @@ mod arch {
         pub fn gemm(_: &mut [f32], _: &[f32], _: &[f32], _: &Gemm) -> bool {
             false
         }
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        pub fn sdpa_decode_head(
+            _: &mut [f32],
+            _: &[f32],
+            _: &[f32],
+            _: &[f32],
+            _: Option<&[f32]>,
+            _: usize,
+            _: usize,
+            _: f32,
+        ) -> bool {
+            false
+        }
+        #[allow(clippy::too_many_arguments)]
+        #[inline(always)]
+        pub fn sdpa_decode_batch_entry(
+            _: &mut [f32],
+            _: &[f32],
+            _: &[f32],
+            _: &[f32],
+            _: Option<&[f32]>,
+            _: usize,
+            _: usize,
+            _: usize,
+            _: f32,
+        ) -> bool {
+            false
+        }
     }
 
     pub(super) fn unary_inplace<T: 'static>(dst: &mut [T], op: UnaryOp) -> bool {
@@ -2460,6 +2763,59 @@ mod arch {
     pub(super) fn conv1d<T: 'static>(dst: &mut [T], src: &[T], w: &[T], s: &Conv1d) -> bool {
         match (as_f32_mut(dst), as_f32(src), as_f32(w)) {
             (Some(dst), Some(src), Some(w)) => imp::conv1d(dst, src, w, s),
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sdpa_decode_head<T: 'static>(
+        out: &mut [T],
+        q: &[T],
+        k: &[T],
+        v: &[T],
+        mask: Option<&[T]>,
+        hd: usize,
+        kv: usize,
+        scale: f32,
+    ) -> bool {
+        match (as_f32_mut(out), as_f32(q), as_f32(k), as_f32(v)) {
+            (Some(out), Some(q), Some(k), Some(v)) => {
+                let mask = match mask {
+                    Some(m) => match as_f32(m) {
+                        Some(m) => Some(m),
+                        None => return false,
+                    },
+                    None => None,
+                };
+                imp::sdpa_decode_head(out, q, k, v, mask, hd, kv, scale)
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sdpa_decode_batch_entry<T: 'static>(
+        out: &mut [T],
+        q: &[T],
+        k: &[T],
+        v: &[T],
+        mask: Option<&[T]>,
+        h: usize,
+        d: usize,
+        kv: usize,
+        scale: f32,
+    ) -> bool {
+        match (as_f32_mut(out), as_f32(q), as_f32(k), as_f32(v)) {
+            (Some(out), Some(q), Some(k), Some(v)) => {
+                let mask = match mask {
+                    Some(m) => match as_f32(m) {
+                        Some(m) => Some(m),
+                        None => return false,
+                    },
+                    None => None,
+                };
+                imp::sdpa_decode_batch_entry(out, q, k, v, mask, h, d, kv, scale)
+            }
             _ => false,
         }
     }

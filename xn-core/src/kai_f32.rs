@@ -128,6 +128,71 @@ thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
 }
 
+/// Transpose a `k x m` matrix (`src` with row stride `st`) into an `m x k` matrix (`dst` with
+/// row stride `k`), tiled for cache locality with 4x4 NEON vector transposes.
+///
+/// # Safety
+/// `src` has at least `(k - 1) * st + m` readable elements (when `k > 0 && m > 0`),
+/// and `dst` has at least `m * k` writable elements.
+unsafe fn transpose_kxm_to_mxk(src: *const f32, st: usize, dst: *mut f32, m: usize, k: usize) {
+    use core::arch::aarch64::*;
+    const TILE: usize = 32;
+    unsafe {
+        let mut p_t = 0;
+        while p_t < k {
+            let p_end = (p_t + TILE).min(k);
+            let mut i_t = 0;
+            while i_t < m {
+                let i_end = (i_t + TILE).min(m);
+                let mut p = p_t;
+                while p + 4 <= p_end {
+                    let mut i = i_t;
+                    while i + 4 <= i_end {
+                        let r0 = vld1q_f32(src.add(p * st + i));
+                        let r1 = vld1q_f32(src.add((p + 1) * st + i));
+                        let r2 = vld1q_f32(src.add((p + 2) * st + i));
+                        let r3 = vld1q_f32(src.add((p + 3) * st + i));
+                        let t0 = vtrn1q_f32(r0, r1);
+                        let t1 = vtrn2q_f32(r0, r1);
+                        let t2 = vtrn1q_f32(r2, r3);
+                        let t3 = vtrn2q_f32(r2, r3);
+                        vst1q_f32(
+                            dst.add(i * k + p),
+                            vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)),
+                        );
+                        vst1q_f32(
+                            dst.add((i + 1) * k + p),
+                            vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)),
+                        );
+                        vst1q_f32(
+                            dst.add((i + 2) * k + p),
+                            vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)),
+                        );
+                        vst1q_f32(
+                            dst.add((i + 3) * k + p),
+                            vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)),
+                        );
+                        i += 4;
+                    }
+                    for ii in i..i_end {
+                        for dp in 0..4 {
+                            *dst.add(ii * k + p + dp) = *src.add((p + dp) * st + ii);
+                        }
+                    }
+                    p += 4;
+                }
+                for pp in p..p_end {
+                    for ii in i_t..i_end {
+                        *dst.add(ii * k + pp) = *src.add(pp * st + ii);
+                    }
+                }
+                i_t += TILE;
+            }
+            p_t += TILE;
+        }
+    }
+}
+
 fn grow(buf: &mut Vec<f32>, bytes: usize) -> *mut c_void {
     let len = bytes.div_ceil(4);
     if buf.len() < len {
@@ -385,12 +450,10 @@ pub(crate) fn gemm(
                 let (ptr, stride) = match lhs_layout {
                     Lhs::MxK(st) => (src.as_ptr(), st),
                     Lhs::KxM(st) => {
-                        lhs_t.resize(m * k, 0.0);
-                        for (p, col) in src.chunks(st).take(k).enumerate() {
-                            for (i, &x) in col[..m].iter().enumerate() {
-                                lhs_t[i * k + p] = x;
-                            }
+                        if lhs_t.len() < m * k {
+                            lhs_t.resize(m * k, 0.0);
                         }
+                        transpose_kxm_to_mxk(src.as_ptr(), st, lhs_t.as_mut_ptr(), m, k);
                         (lhs_t.as_ptr(), k)
                     }
                 };

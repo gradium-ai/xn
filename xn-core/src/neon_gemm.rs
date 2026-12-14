@@ -271,6 +271,309 @@ pub fn gemm_dot_batched(
     });
 }
 
+/// Multi-head single-query SDPA for all `h` heads of one batch element in a single sequential
+/// sweep over `k` and a single sequential sweep over `v`.
+///
+/// The KV cache is laid out `[kv, h, d]`: iterating one head at a time strides by `h * d`
+/// (typically 2 KB) and sweeps the whole cache `h` times. Walking `j` outermost reads each
+/// token's contiguous `h * d` block once, turning `2 * h` strided passes into two sequential
+/// streams.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_decode_batch_entry(
+    out: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    mask: Option<&[f32]>,
+    h: usize,
+    d: usize,
+    kv: usize,
+    scale: f32,
+) {
+    let hd = h * d;
+    debug_assert_eq!(out.len(), hd);
+    debug_assert_eq!(q.len(), hd);
+    debug_assert!(kv > 0);
+    debug_assert!(k.len() >= kv * hd);
+    debug_assert!(v.len() >= kv * hd);
+    if let Some(m) = mask {
+        debug_assert!(m.len() >= kv);
+    }
+
+    // Score table `[h, kv]`: stack-allocated for the common `h * kv <= 4096` case (e.g. 8 heads
+    // x 512 tokens = 16 KB, fits in L1d).
+    let total_scores = h * kv;
+    let mut stack_scores = [0f32; 4096];
+    let mut heap_scores;
+    let scores: &mut [f32] = if total_scores <= stack_scores.len() {
+        &mut stack_scores[..total_scores]
+    } else {
+        heap_scores = vec![0f32; total_scores];
+        &mut heap_scores[..]
+    };
+
+    // SAFETY: bounds checked above and asserted by `CpuDevice::sdpa_decode`.
+    unsafe {
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let op = out.as_mut_ptr();
+        let sp = scores.as_mut_ptr();
+        let mp = mask.map(|m| m.as_ptr());
+        let d4 = d / 4 * 4;
+
+        // Pass 1: single sequential sweep over `k[0..kv]` across all `h` heads.
+        for j in 0..kv {
+            let kj_base = kp.add(j * hd);
+            let mval = mp.map_or(0.0, |m| *m.add(j));
+            for hh in 0..h {
+                let qh = qp.add(hh * d);
+                let kh = kj_base.add(hh * d);
+                let mut a0 = vdupq_n_f32(0.0);
+                let mut a1 = vdupq_n_f32(0.0);
+                let mut t = 0;
+                while t + 8 <= d4 {
+                    a0 = vfmaq_f32(a0, vld1q_f32(qh.add(t)), vld1q_f32(kh.add(t)));
+                    a1 = vfmaq_f32(a1, vld1q_f32(qh.add(t + 4)), vld1q_f32(kh.add(t + 4)));
+                    t += 8;
+                }
+                while t < d4 {
+                    a0 = vfmaq_f32(a0, vld1q_f32(qh.add(t)), vld1q_f32(kh.add(t)));
+                    t += 4;
+                }
+                let mut s = vaddvq_f32(vaddq_f32(a0, a1));
+                for tt in d4..d {
+                    s += *qh.add(tt) * *kh.add(tt);
+                }
+                s = s * scale + mval;
+                *sp.add(hh * kv + j) = s;
+            }
+        }
+
+        // Pass 2: vectorized softmax per head.
+        for hh in 0..h {
+            crate::simd_math::softmax_row_inplace(&mut scores[hh * kv..(hh + 1) * kv]);
+        }
+
+        // Pass 3: single sequential sweep over `v[0..kv]` accumulating into `out[0..hd]` (which
+        // is `h * d * 4` = 2 KB, hot in L1d).
+        out.fill(0.0);
+        for j in 0..kv {
+            let vj_base = vp.add(j * hd);
+            for hh in 0..h {
+                let p = *sp.add(hh * kv + j);
+                let pv = vdupq_n_f32(p);
+                let vh = vj_base.add(hh * d);
+                let oh = op.add(hh * d);
+                let mut t = 0;
+                while t + 8 <= d4 {
+                    let o0 = vfmaq_f32(vld1q_f32(oh.add(t)), vld1q_f32(vh.add(t)), pv);
+                    let o1 = vfmaq_f32(vld1q_f32(oh.add(t + 4)), vld1q_f32(vh.add(t + 4)), pv);
+                    vst1q_f32(oh.add(t), o0);
+                    vst1q_f32(oh.add(t + 4), o1);
+                    t += 8;
+                }
+                while t < d4 {
+                    let o0 = vfmaq_f32(vld1q_f32(oh.add(t)), vld1q_f32(vh.add(t)), pv);
+                    vst1q_f32(oh.add(t), o0);
+                    t += 4;
+                }
+                for tt in d4..d {
+                    *oh.add(tt) += p * *vh.add(tt);
+                }
+            }
+        }
+    }
+}
+
+/// One head of single-query scaled dot-product attention (`q @ k^T * scale + mask -> softmax -> @ v`)
+/// using two-pass max-subtracted softmax with NEON 4-key dot products, vectorized `simd_math`
+/// softmax, and NEON 4-row value accumulation.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_decode_head(
+    out: &mut [f32],
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    mask: Option<&[f32]>,
+    hd: usize,
+    kv: usize,
+    scale: f32,
+) {
+    let d = q.len();
+    debug_assert_eq!(out.len(), d);
+    debug_assert!(kv > 0);
+    debug_assert!(k.len() >= (kv - 1) * hd + d);
+    debug_assert!(v.len() >= (kv - 1) * hd + d);
+    if let Some(m) = mask {
+        debug_assert!(m.len() >= kv);
+    }
+
+    let mut stack_scores = [0f32; 1024];
+    let mut heap_scores;
+    let scores: &mut [f32] = if kv <= stack_scores.len() {
+        &mut stack_scores[..kv]
+    } else {
+        heap_scores = vec![0f32; kv];
+        &mut heap_scores[..]
+    };
+
+    // SAFETY: bounds checked by `debug_assert!` above and asserted by `CpuDevice::sdpa_decode`.
+    unsafe {
+        let qp = q.as_ptr();
+        let kp = k.as_ptr();
+        let vp = v.as_ptr();
+        let sp = scores.as_mut_ptr();
+        let mp = mask.map(|m| m.as_ptr());
+        let d4 = d / 4 * 4;
+        let vscale = vdupq_n_f32(scale);
+
+        // Pass 1: scores[j] = (q . k[j]) * scale + mask[j], four keys at a time.
+        let mut j = 0;
+        while j + 4 <= kv {
+            let k0 = kp.add(j * hd);
+            let k1 = k0.add(hd);
+            let k2 = k1.add(hd);
+            let k3 = k2.add(hd);
+            let mut a0 = vdupq_n_f32(0.0);
+            let mut a1 = vdupq_n_f32(0.0);
+            let mut a2 = vdupq_n_f32(0.0);
+            let mut a3 = vdupq_n_f32(0.0);
+            let mut t = 0;
+            while t < d4 {
+                let qv = vld1q_f32(qp.add(t));
+                a0 = vfmaq_f32(a0, qv, vld1q_f32(k0.add(t)));
+                a1 = vfmaq_f32(a1, qv, vld1q_f32(k1.add(t)));
+                a2 = vfmaq_f32(a2, qv, vld1q_f32(k2.add(t)));
+                a3 = vfmaq_f32(a3, qv, vld1q_f32(k3.add(t)));
+                t += 4;
+            }
+            let lo = vpaddq_f32(a0, a1);
+            let hi = vpaddq_f32(a2, a3);
+            let mut s = vpaddq_f32(lo, hi);
+            if d4 < d {
+                let mut tail = [0f32; 4];
+                for tt in d4..d {
+                    let qx = *qp.add(tt);
+                    tail[0] += qx * *k0.add(tt);
+                    tail[1] += qx * *k1.add(tt);
+                    tail[2] += qx * *k2.add(tt);
+                    tail[3] += qx * *k3.add(tt);
+                }
+                s = vaddq_f32(s, vld1q_f32(tail.as_ptr()));
+            }
+            s = vmulq_f32(s, vscale);
+            if let Some(mp) = mp {
+                s = vaddq_f32(s, vld1q_f32(mp.add(j)));
+            }
+            vst1q_f32(sp.add(j), s);
+            j += 4;
+        }
+        while j < kv {
+            let kj = kp.add(j * hd);
+            let mut a = vdupq_n_f32(0.0);
+            let mut t = 0;
+            while t < d4 {
+                a = vfmaq_f32(a, vld1q_f32(qp.add(t)), vld1q_f32(kj.add(t)));
+                t += 4;
+            }
+            let mut s = vaddvq_f32(a);
+            for tt in d4..d {
+                s += *qp.add(tt) * *kj.add(tt);
+            }
+            s *= scale;
+            if let Some(mp) = mp {
+                s += *mp.add(j);
+            }
+            *sp.add(j) = s;
+            j += 1;
+        }
+
+        // Pass 2: vectorized softmax over `scores[..kv]`.
+        crate::simd_math::softmax_row_inplace(scores);
+
+        // Pass 3: out = scores @ v. Specialize the common d == 64 case so all 16 vector
+        // accumulators live in NEON registers across the entire `kv` sweep.
+        let op = out.as_mut_ptr();
+        if d == 64 {
+            let mut acc = [vdupq_n_f32(0.0); 16];
+            let mut j = 0;
+            while j + 4 <= kv {
+                let pv = vld1q_f32(sp.add(j));
+                let v0 = vp.add(j * hd);
+                let v1 = v0.add(hd);
+                let v2 = v1.add(hd);
+                let v3 = v2.add(hd);
+                for (i, a) in acc.iter_mut().enumerate() {
+                    let off = 4 * i;
+                    let mut x = vfmaq_laneq_f32::<0>(*a, vld1q_f32(v0.add(off)), pv);
+                    x = vfmaq_laneq_f32::<1>(x, vld1q_f32(v1.add(off)), pv);
+                    x = vfmaq_laneq_f32::<2>(x, vld1q_f32(v2.add(off)), pv);
+                    *a = vfmaq_laneq_f32::<3>(x, vld1q_f32(v3.add(off)), pv);
+                }
+                j += 4;
+            }
+            while j < kv {
+                let pv = vdupq_n_f32(*sp.add(j));
+                let vj = vp.add(j * hd);
+                for (i, a) in acc.iter_mut().enumerate() {
+                    *a = vfmaq_f32(*a, vld1q_f32(vj.add(4 * i)), pv);
+                }
+                j += 1;
+            }
+            for (i, &a) in acc.iter().enumerate() {
+                vst1q_f32(op.add(4 * i), a);
+            }
+        } else {
+            out.fill(0.0);
+            let mut j = 0;
+            while j + 4 <= kv {
+                let pv = vld1q_f32(sp.add(j));
+                let v0 = vp.add(j * hd);
+                let v1 = v0.add(hd);
+                let v2 = v1.add(hd);
+                let v3 = v2.add(hd);
+                let mut t = 0;
+                while t < d4 {
+                    let mut a = vld1q_f32(op.add(t));
+                    a = vfmaq_laneq_f32::<0>(a, vld1q_f32(v0.add(t)), pv);
+                    a = vfmaq_laneq_f32::<1>(a, vld1q_f32(v1.add(t)), pv);
+                    a = vfmaq_laneq_f32::<2>(a, vld1q_f32(v2.add(t)), pv);
+                    a = vfmaq_laneq_f32::<3>(a, vld1q_f32(v3.add(t)), pv);
+                    vst1q_f32(op.add(t), a);
+                    t += 4;
+                }
+                if d4 < d {
+                    let (p0, p1, p2, p3) =
+                        (*sp.add(j), *sp.add(j + 1), *sp.add(j + 2), *sp.add(j + 3));
+                    for tt in d4..d {
+                        *op.add(tt) += p0 * *v0.add(tt)
+                            + p1 * *v1.add(tt)
+                            + p2 * *v2.add(tt)
+                            + p3 * *v3.add(tt);
+                    }
+                }
+                j += 4;
+            }
+            while j < kv {
+                let p = *sp.add(j);
+                let pv = vdupq_n_f32(p);
+                let vj = vp.add(j * hd);
+                let mut t = 0;
+                while t < d4 {
+                    let a = vfmaq_f32(vld1q_f32(op.add(t)), vld1q_f32(vj.add(t)), pv);
+                    vst1q_f32(op.add(t), a);
+                    t += 4;
+                }
+                for tt in d4..d {
+                    *op.add(tt) += p * *vj.add(tt);
+                }
+                j += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +884,91 @@ mod tests {
             (700, 5, 30),
         ] {
             check(m, n, k, 3);
+        }
+    }
+
+    #[test]
+    fn sdpa_decode_head_matches_scalar_reference() {
+        for (h, d, kv) in
+            [(8, 64, 1), (8, 64, 3), (8, 64, 4), (8, 64, 19), (8, 64, 250), (4, 13, 17)]
+        {
+            let hd = h * d;
+            let q = data(d, 31);
+            let k = data(kv * hd, 32);
+            let v = data(kv * hd, 33);
+            let scale = 1.0 / (d as f32).sqrt();
+            for masked in [false, true] {
+                let mask: Option<Vec<f32>> = masked.then(|| {
+                    (0..kv)
+                        .map(|j| if j > 0 && j % 5 == 0 { f32::NEG_INFINITY } else { 0.0 })
+                        .collect()
+                });
+                let mut got = vec![0f32; d];
+                sdpa_decode_head(&mut got, &q, &k, &v, mask.as_deref(), hd, kv, scale);
+
+                // Scalar reference
+                let mut scores = vec![0f32; kv];
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..kv {
+                    let mut s = 0f32;
+                    for t in 0..d {
+                        s += q[t] * k[j * hd + t];
+                    }
+                    s *= scale;
+                    if let Some(m) = &mask {
+                        s += m[j];
+                    }
+                    scores[j] = s;
+                    max = max.max(s);
+                }
+                let mut denom = 0f32;
+                for s in &mut scores {
+                    *s = (*s - max).exp();
+                    denom += *s;
+                }
+                let mut want = vec![0f32; d];
+                for j in 0..kv {
+                    let p = scores[j] / denom;
+                    for t in 0..d {
+                        want[t] += p * v[j * hd + t];
+                    }
+                }
+                assert_close(&got, &want, &format!("sdpa d={d} kv={kv} masked={masked}"));
+            }
+        }
+    }
+
+    #[test]
+    fn sdpa_decode_batch_entry_matches_per_head() {
+        for (h, d, kv) in [(8, 64, 1), (8, 64, 17), (8, 64, 180), (4, 13, 25)] {
+            let hd = h * d;
+            let q = data(hd, 41);
+            let k = data(kv * hd, 42);
+            let v = data(kv * hd, 43);
+            let scale = 1.0 / (d as f32).sqrt();
+            for masked in [false, true] {
+                let mask: Option<Vec<f32>> = masked.then(|| {
+                    (0..kv)
+                        .map(|j| if j > 0 && j % 7 == 0 { f32::NEG_INFINITY } else { 0.0 })
+                        .collect()
+                });
+                let mut got = vec![0f32; hd];
+                sdpa_decode_batch_entry(&mut got, &q, &k, &v, mask.as_deref(), h, d, kv, scale);
+                let mut want = vec![0f32; hd];
+                for hh in 0..h {
+                    sdpa_decode_head(
+                        &mut want[hh * d..(hh + 1) * d],
+                        &q[hh * d..(hh + 1) * d],
+                        &k[hh * d..],
+                        &v[hh * d..],
+                        mask.as_deref(),
+                        hd,
+                        kv,
+                        scale,
+                    );
+                }
+                assert_close(&got, &want, &format!("sdpa_batch h={h} d={d} kv={kv} m={masked}"));
+            }
         }
     }
 }
