@@ -77,13 +77,14 @@ impl<T: WithDTypeF, B: Backend> Linear<T, B> {
         // The weight is a parameter, so the CPU gemm may keep it packed across calls.
         let len = self.weight.elem_count();
         let parameter = crate::cpu_backend::parameter::<T, _>(&*self.weight.storage()?, len);
-        let x =
-            gemm::packed_cache::with_constant(parameter, || crate::ops::matmul_t(x, &self.weight))?;
-        let x = match &self.bias {
-            Some(bias) => x.broadcast_add(bias)?,
-            None => x,
-        };
-        Ok(x)
+        match &self.bias {
+            Some(bias) => gemm::packed_cache::with_constant(parameter, || {
+                crate::ops::matmul_t_add_bias(x, &self.weight, bias)
+            }),
+            None => gemm::packed_cache::with_constant(parameter, || {
+                crate::ops::matmul_t(x, &self.weight)
+            }),
+        }
     }
 
     pub fn device(&self) -> &B {

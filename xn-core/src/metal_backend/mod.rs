@@ -67,6 +67,8 @@ const KERNEL_SRCS: &[&str] = &[
     include_str!("../../metal-kernels/im2col1d.metal"),
     include_str!("../../metal-kernels/col2im1d.metal"),
     include_str!("../../metal-kernels/cast.metal"),
+    include_str!("../../metal-kernels/sdpa_decode.metal"),
+    include_str!("../../metal-kernels/splitk_reduce.metal"),
 ];
 
 /// The dtype-generic kernels (integer arithmetic or pure data movement); only
@@ -110,7 +112,7 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
         "unary" => (2, wg1d, Dt::Float),
         "binary" => (3, wg1d, Dt::Any),
         "scale_add" => (2, wg1d, Dt::Float),
-        "broadcast" => (4, wg1d, Dt::Any),
+        "broadcast" => (3, wg1d, Dt::Any),
         "softmax" => (2, wg1d, Dt::Float),
         "rmsnorm" => (3, wg1d, Dt::Float),
         "layernorm" => (4, wg1d, Dt::Float),
@@ -120,10 +122,12 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
         "reduce_arg" => (2, wg1d, Dt::Float),
         "transpose" => (2, wg1d, Dt::Any),
         "copy2d" => (2, wg1d, Dt::Any),
-        "copy_strided" => (3, wg1d, Dt::Any),
+        "copy_strided" => (2, wg1d, Dt::Any),
         "index_select" => (3, wg1d, Dt::Any),
         "causality_mask" => (1, wg1d, Dt::Float),
         "scatter_set" => (3, wg1d, Dt::Any),
+        "sdpa_decode" => (5, (256, 1, 1), Dt::Float),
+        "splitk_reduce" => (3, wg1d, Dt::F32Only),
         "gemm_tiled" => (3, (16, 16, 1), Dt::Float),
         "gemv" => (3, wg1d, Dt::Float),
         // conv kernels are f32-only; other dtypes must fail pipeline lookup.
@@ -163,28 +167,35 @@ fn command_buffer_gpu_times(cmd: &metal::CommandBufferRef) -> (f64, f64) {
     (send("GPUStartTime"), send("GPUEndTime"))
 }
 
-/// Little-endian push-constant byte builder. The MSL kernels declare their
-/// push constants as a struct of `uint`/`float` fields, which have identical
-/// sequential layout.
-#[derive(Default)]
+/// Stack-allocated little-endian push-constant byte builder (zero heap allocation per dispatch).
+/// The MSL kernels declare their push constants as a struct of `uint`/`float` fields, which have
+/// identical sequential layout.
 struct Pc {
-    bytes: Vec<u8>,
+    bytes: [u8; 160],
+    len: usize,
 }
 
 impl Pc {
     fn new() -> Self {
-        Self { bytes: Vec::with_capacity(64) }
+        Self { bytes: [0u8; 160], len: 0 }
     }
     fn u32(mut self, v: u32) -> Self {
-        self.bytes.extend_from_slice(&v.to_le_bytes());
+        let end = self.len + 4;
+        self.bytes[self.len..end].copy_from_slice(&v.to_le_bytes());
+        self.len = end;
         self
     }
     fn f32(mut self, v: f32) -> Self {
-        self.bytes.extend_from_slice(&v.to_le_bytes());
+        let end = self.len + 4;
+        self.bytes[self.len..end].copy_from_slice(&v.to_le_bytes());
+        self.len = end;
         self
     }
     fn usize(self, v: usize) -> Self {
         self.u32(v as u32)
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
 }
 
@@ -214,6 +225,15 @@ struct MlxGemmParams {
     batch_ndim: i32,
 }
 
+#[repr(C)]
+struct MlxGemmAddMMParams {
+    ldc: i32,
+    fdc: i32,
+    batch_stride_c: usize,
+    alpha: f32,
+    beta: f32,
+}
+
 /// MLX GEMM tile configuration: block size (bm, bn, bk) = (32, 32, 16) and
 /// (wm, wn) = (2, 2) simdgroups per threadgroup, matching the instantiations
 /// in `mlx_gemm.metal`.
@@ -226,10 +246,12 @@ const MLX_BK: usize = 16;
 /// in `kernel_def`.
 const GEMV_NSG: u32 = 8;
 
-/// Commands recorded per command buffer before it is committed (without
-/// waiting): the GPU starts executing early batches while the host keeps
-/// recording later ones, instead of sitting idle until the flush.
-const SUBMIT_CHUNK: u32 = 256;
+/// Commands recorded before committing the first batch when the GPU queue is
+/// idle: wakes the GPU quickly after a readback or at frame 0 (improves TTFA).
+const SUBMIT_KICKSTART: u32 = 16;
+
+/// Commands recorded per command buffer once the GPU is already busy.
+const SUBMIT_CHUNK: u32 = 64;
 
 /// Max committed-but-unretired command buffers before recording applies
 /// backpressure by waiting for the oldest one. Bounds how much memory the
@@ -262,6 +284,7 @@ struct OpCtx {
 
 /// A committed, possibly still executing command buffer.
 struct InFlight {
+    seq: u64,
     cmd: metal::CommandBuffer,
     /// Buffers to recycle once this batch has completed.
     free_bufs: Vec<PooledBuf>,
@@ -350,6 +373,10 @@ pub struct DeviceInner {
     mlx_pipelines: Mutex<HashMap<String, Option<metal::ComputePipelineState>>>,
     pool: Mutex<BufferPool>,
     ctx: Mutex<OpCtx>,
+    /// Monotonic batch sequence number of the current open (uncommitted) command buffer.
+    cur_seq: std::sync::atomic::AtomicU64,
+    /// Highest batch sequence number whose GPU execution has completed and retired.
+    retired_seq: std::sync::atomic::AtomicU64,
     /// 0 = off; 1 = per-kernel profiling (flush after every command); 2 =
     /// batch-level profiling (normal batching, per-command-buffer stats).
     profile_mode: u8,
@@ -445,6 +472,8 @@ impl Device {
                 prof_names: Vec::new(),
                 in_flight: std::collections::VecDeque::new(),
             }),
+            cur_seq: std::sync::atomic::AtomicU64::new(1),
+            retired_seq: std::sync::atomic::AtomicU64::new(0),
             profile_mode,
             use_mlx_gemv,
             pstats: Mutex::new(ProfStats::default()),
@@ -520,14 +549,17 @@ impl Device {
         &self,
         trans: &str,
         dt: &str,
+        tile: (usize, usize, usize),
         aligned: (bool, bool, bool),
         has_batch: bool,
+        has_bias: bool,
     ) -> Option<metal::ComputePipelineState> {
+        let (bm, bn, bk) = tile;
         let (align_m, align_n, align_k) = aligned;
-        let name = format!("gemm_{trans}_{dt}_{dt}_32_32_16_2_2");
+        let name = format!("gemm_{trans}_{dt}_{dt}_{bm}_{bn}_{bk}_2_2");
         let key = format!(
-            "{name}_{}{}{}{}",
-            align_m as u8, align_n as u8, align_k as u8, has_batch as u8
+            "{name}_{}{}{}{}{}",
+            align_m as u8, align_n as u8, align_k as u8, has_batch as u8, has_bias as u8
         );
         let mut cache = self.mlx_pipelines.lock().unwrap();
         if let Some(p) = cache.get(&key) {
@@ -542,7 +574,7 @@ impl Device {
             );
         };
         set_bool(&has_batch, 10);
-        set_bool(&false, 100); // use_out_source
+        set_bool(&has_bias, 100); // use_out_source
         set_bool(&false, 110); // do_axpby
         set_bool(&align_m, 200);
         set_bool(&align_n, 201);
@@ -559,22 +591,34 @@ impl Device {
 
     /// Look up (or build) an MLX GEMV pipeline. Returns `None` (cached) when
     /// the instantiation is unavailable, e.g. bf16 without `bfloat` support.
-    fn get_mlx_gemv_pipeline(&self, name: &str) -> Option<metal::ComputePipelineState> {
+    fn get_mlx_gemv_pipeline(
+        &self,
+        name: &str,
+        has_bias: bool,
+    ) -> Option<metal::ComputePipelineState> {
+        let key = if has_bias { format!("{name}_b") } else { name.to_string() };
         let mut cache = self.mlx_pipelines.lock().unwrap();
-        if let Some(p) = cache.get(name) {
+        if let Some(p) = cache.get(&key) {
             return p.clone();
         }
+        let fcv = metal::FunctionConstantValues::new();
+        fcv.set_constant_value_at_index(
+            &has_bias as *const bool as *const std::ffi::c_void,
+            metal::MTLDataType::Bool,
+            0,
+        );
         let pipeline = self
             .mlx_gemv_library
-            .get_function(name, None)
+            .get_function(name, Some(fcv))
             .ok()
             .and_then(|f| self.device.new_compute_pipeline_state_with_function(&f).ok());
-        cache.insert(name.to_string(), pipeline.clone());
+        cache.insert(key, pipeline.clone());
         pipeline
     }
 
     /// Record an MLX GEMV dispatch into the current batch. `mat`/`vec` carry
     /// byte offsets; `sizes` is (in_vec_size, out_vec_size, matrix ld).
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_mlx_gemv(
         &self,
         pipeline: &metal::ComputePipelineState,
@@ -582,6 +626,7 @@ impl Device {
         mat: (&metal::BufferRef, u64),
         vec: (&metal::BufferRef, u64),
         out: &metal::BufferRef,
+        bias: Option<&metal::BufferRef>,
         sizes: (i32, i32, i32),
         batch_strides: (u64, u64),
         grid: (u64, u64, u64),
@@ -600,6 +645,9 @@ impl Device {
         enc.set_bytes(5, 4, &ld as *const i32 as *const c_void);
         enc.set_bytes(6, 8, &batch_strides.0 as *const u64 as *const c_void);
         enc.set_bytes(7, 8, &batch_strides.1 as *const u64 as *const c_void);
+        if let Some(b) = bias {
+            enc.set_buffer(8, Some(b), 0);
+        }
         enc.dispatch_thread_groups(
             metal::MTLSize::new(grid.0, grid.1, grid.2),
             metal::MTLSize::new(group.0, group.1, group.2),
@@ -617,15 +665,17 @@ impl Device {
     /// Record an MLX GEMM dispatch into the current batch. `a`/`b` carry byte
     /// offsets; grid is (tiles_n, tiles_m, batch) with a (32, 2, 2)
     /// threadgroup (one simdgroup per (wn, wm) tile quadrant).
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_mlx_gemm(
         &self,
         pipeline: &metal::ComputePipelineState,
         a: (&metal::BufferRef, u64),
         b: (&metal::BufferRef, u64),
+        bias: Option<(&metal::BufferRef, &MlxGemmAddMMParams)>,
         d: &metal::BufferRef,
         params: &MlxGemmParams,
         batch: i32,
-        batch_strides: &[isize; 2],
+        batch_strides: &[isize; 3],
         groups: (u64, u64, u64),
     ) -> Result<()> {
         use std::ffi::c_void;
@@ -634,6 +684,14 @@ impl Device {
         enc.set_compute_pipeline_state(pipeline);
         enc.set_buffer(0, Some(a.0), a.1);
         enc.set_buffer(1, Some(b.0), b.1);
+        if let Some((c_buf, addmm)) = bias {
+            enc.set_buffer(2, Some(c_buf), 0);
+            enc.set_bytes(
+                5,
+                std::mem::size_of::<MlxGemmAddMMParams>() as u64,
+                addmm as *const MlxGemmAddMMParams as *const c_void,
+            );
+        }
         enc.set_buffer(3, Some(d), 0);
         enc.set_bytes(
             4,
@@ -643,7 +701,7 @@ impl Device {
         enc.set_bytes(6, std::mem::size_of::<i32>() as u64, &batch as *const i32 as *const c_void);
         enc.set_bytes(
             7,
-            std::mem::size_of::<[isize; 2]>() as u64,
+            std::mem::size_of::<[isize; 3]>() as u64,
             batch_strides.as_ptr() as *const c_void,
         );
         enc.dispatch_thread_groups(
@@ -692,10 +750,11 @@ impl Device {
         for (i, b) in buffers.iter().enumerate() {
             enc.set_buffer(i as u64, Some(b), 0);
         }
+        let pc_bytes = push.as_slice();
         enc.set_bytes(
             buffers.len() as u64,
-            push.bytes.len() as u64,
-            push.bytes.as_ptr() as *const std::ffi::c_void,
+            pc_bytes.len() as u64,
+            pc_bytes.as_ptr() as *const std::ffi::c_void,
         );
         enc.dispatch_thread_groups(
             metal::MTLSize::new(gx as u64, gy as u64, gz as u64),
@@ -706,9 +765,9 @@ impl Device {
             // The matmul kernels' push constants start with (m, n, k); decode
             // them so the profile splits matmuls by shape.
             let is_matmul = kernel.starts_with("gemv") || kernel.starts_with("gemm_tiled");
-            let name = if is_matmul && push.bytes.len() >= 12 {
+            let name = if is_matmul && pc_bytes.len() >= 12 {
                 let f =
-                    |i: usize| u32::from_le_bytes(push.bytes[4 * i..4 * i + 4].try_into().unwrap());
+                    |i: usize| u32::from_le_bytes(pc_bytes[4 * i..4 * i + 4].try_into().unwrap());
                 format!("{kernel} (m={}, n={}, k={})", f(0), f(1), f(2))
             } else {
                 kernel.to_string()
@@ -844,6 +903,41 @@ impl Device {
         Ok(())
     }
 
+    /// Wait only until batch `target_seq` has completed, leaving later batches running on the GPU.
+    fn flush_up_to(&self, target_seq: u64, reason: &'static str) -> Result<()> {
+        if target_seq == 0
+            || target_seq <= self.retired_seq.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let mut ctx = self.ctx.lock().unwrap();
+        if ctx.cmd_buffer.is_some()
+            && self.cur_seq.load(std::sync::atomic::Ordering::Acquire) == target_seq
+        {
+            self.submit_locked(&mut ctx);
+        }
+        let Some(idx) = ctx.in_flight.iter().rposition(|f| f.seq <= target_seq) else {
+            return Ok(());
+        };
+        let t0 = (self.profile_mode > 0).then(std::time::Instant::now);
+        ctx.in_flight[idx].cmd.wait_until_completed();
+        if let Some(t0) = t0 {
+            let wait_ns = t0.elapsed().as_nanos();
+            let mut stats = self.pstats.lock().unwrap();
+            stats.flushes += 1;
+            stats.wait_ns += wait_ns;
+            let e = stats.wait_reasons.entry(reason).or_insert((0, 0));
+            e.0 += 1;
+            e.1 += wait_ns;
+        }
+        while ctx.in_flight.front().is_some_and(|f| {
+            f.seq <= target_seq || f.cmd.status() == metal::MTLCommandBufferStatus::Completed
+        }) {
+            self.retire_one(&mut ctx);
+        }
+        Ok(())
+    }
+
     /// Commit the currently-recorded batch without waiting, so the GPU starts
     /// executing it while the host keeps recording. No-op when nothing is
     /// recorded.
@@ -852,8 +946,10 @@ impl Device {
             enc.end_encoding();
         }
         if let Some(cmd) = ctx.cmd_buffer.take() {
+            let seq = self.cur_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             cmd.commit();
             ctx.in_flight.push_back(InFlight {
+                seq,
                 cmd,
                 free_bufs: std::mem::take(&mut ctx.free_bufs),
                 names: std::mem::take(&mut ctx.prof_names),
@@ -862,12 +958,12 @@ impl Device {
         ctx.n_dispatches = 0;
     }
 
-    /// Pipelined submission: once `SUBMIT_CHUNK` commands are recorded,
-    /// commit the batch without waiting. Completed batches retire eagerly so
-    /// their buffers recycle; if too many batches are outstanding, block on
-    /// the oldest for backpressure.
+    /// Pipelined submission: once enough commands are recorded (a smaller kickstart
+    /// batch when the GPU queue is idle, `SUBMIT_CHUNK` once busy), commit without
+    /// waiting. Completed batches retire eagerly so their buffers recycle.
     fn maybe_submit(&self, ctx: &mut OpCtx) -> Result<()> {
-        if ctx.n_dispatches < SUBMIT_CHUNK {
+        let threshold = if ctx.in_flight.is_empty() { SUBMIT_KICKSTART } else { SUBMIT_CHUNK };
+        if ctx.n_dispatches < threshold {
             return Ok(());
         }
         self.submit_locked(ctx);
@@ -901,6 +997,7 @@ impl Device {
         let Some(fl) = ctx.in_flight.pop_front() else {
             return;
         };
+        self.retired_seq.store(fl.seq, std::sync::atomic::Ordering::Release);
         if self.profile_mode > 0 {
             // GPUStartTime/GPUEndTime are not exposed by metal-rs; call the
             // Objective-C selectors directly (CFTimeInterval seconds).
@@ -1015,11 +1112,10 @@ pub struct Storage<T: WithDType> {
     len: usize,
     /// Allocation size class; used to return the buffer to the pool on drop.
     class: u64,
-    /// Whether the buffer has ever been referenced by a recorded GPU command.
-    /// While false, host reads/writes need no pipeline drain: the pool only
-    /// recycles buffers from completed batches, so a fresh storage has no
-    /// pending GPU references.
-    gpu_used: std::sync::atomic::AtomicBool,
+    /// Batch sequence number of the last GPU command that referenced this buffer
+    /// (`0` while never referenced by the GPU). Host accesses only wait up to this
+    /// sequence number, allowing subsequent GPU batches to remain in flight.
+    gpu_seq: std::sync::atomic::AtomicU64,
     device: Device,
     _t: PhantomData<T>,
 }
@@ -1037,15 +1133,17 @@ impl<T: WithDType> Storage<T> {
         self.len == 0
     }
 
-    /// The underlying buffer, for use in a recorded GPU command; marks the
-    /// storage as GPU-referenced so later host accesses drain the pipeline.
+    /// The underlying buffer, for use in a recorded GPU command; tags the
+    /// storage with the current batch sequence so host accesses wait only for it.
     fn buf(&self) -> &metal::BufferRef {
-        self.gpu_used.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seq = self.device.cur_seq.load(std::sync::atomic::Ordering::Relaxed);
+        self.gpu_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
         &self.buffer
     }
 
-    fn is_gpu_used(&self) -> bool {
-        self.gpu_used.load(std::sync::atomic::Ordering::Relaxed)
+    fn flush_if_used(&self, reason: &'static str) -> Result<()> {
+        let seq = self.gpu_seq.load(std::sync::atomic::Ordering::Relaxed);
+        self.device.flush_up_to(seq, reason)
     }
 
     /// Host view of the shared memory as `&[T]`.
@@ -1059,29 +1157,22 @@ impl<T: WithDType> Storage<T> {
 
 impl<T: WithDType> Drop for Storage<T> {
     fn drop(&mut self) {
-        // The current (unsubmitted) batch may still reference this buffer, so
-        // defer recycling it until the next flush completes on the GPU.
-        self.device.defer_free(PooledBuf {
-            buffer: self.buffer.clone(),
-            ptr: self.ptr as usize,
-            class: self.class,
-        });
+        let pooled =
+            PooledBuf { buffer: self.buffer.clone(), ptr: self.ptr as usize, class: self.class };
+        let seq = self.gpu_seq.load(std::sync::atomic::Ordering::Relaxed);
+        if seq == 0 || seq <= self.device.retired_seq.load(std::sync::atomic::Ordering::Acquire) {
+            // Never referenced by any GPU command, or its last GPU batch already completed:
+            // recycle immediately into the pool.
+            self.device.pool.lock().unwrap().free.entry(pooled.class).or_default().push(pooled);
+            return;
+        }
+        // An active or uncommitted batch may still reference this buffer, so
+        // defer recycling it until that batch completes on the GPU.
+        self.device.defer_free(pooled);
     }
 }
 
 impl Device {
-    /// Allocate a small shared buffer holding `data`, for passing `info`
-    /// arrays (dims/strides) to kernels. The caller must pass the returned
-    /// `PooledBuf` to [`Self::defer_free`] *after* recording the dispatch that
-    /// uses it (see the `defer_free` invariant).
-    fn scratch_u32(&self, data: &[u32]) -> Result<PooledBuf> {
-        let (buffer, ptr, class) = self.alloc_buffer(data.len() * 4)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, ptr, data.len() * 4);
-        }
-        Ok(PooledBuf { buffer, ptr: ptr as usize, class })
-    }
-
     /// Schedule a buffer to be recycled into the pool on the next flush.
     ///
     /// Invariant: this must only be called once *every* use of the buffer has

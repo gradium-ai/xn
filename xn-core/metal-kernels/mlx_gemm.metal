@@ -1434,7 +1434,14 @@ template <
     instantiate_gemm(tt, true , true , iname, itype, oname, otype, bm, bn, bk, wm, wn)
 
 instantiate_gemm_transpose_helper(f32, float, f32, float, 32, 32, 16, 2, 2)
+instantiate_gemm_transpose_helper(f32, float, f32, float, 16, 16, 16, 2, 2)
+instantiate_gemm_transpose_helper(f32, float, f32, float, 16, 16, 32, 2, 2)
+instantiate_gemm_transpose_helper(f32, float, f32, float, 16, 32, 16, 2, 2)
 instantiate_gemm_transpose_helper(f16, half, f16, half, 32, 32, 16, 2, 2)
+instantiate_gemm_transpose_helper(f16, half, f16, half, 16, 16, 16, 2, 2)
+instantiate_gemm_transpose_helper(f16, half, f16, half, 16, 32, 16, 2, 2)
 #if defined(__HAVE_BFLOAT__)
 instantiate_gemm_transpose_helper(bf16, bfloat, bf16, bfloat, 32, 32, 16, 2, 2)
+instantiate_gemm_transpose_helper(bf16, bfloat, bf16, bfloat, 16, 16, 16, 2, 2)
+instantiate_gemm_transpose_helper(bf16, bfloat, bf16, bfloat, 16, 32, 16, 2, 2)
 #endif

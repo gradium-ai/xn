@@ -2712,3 +2712,51 @@ fn matmul_on_offset_views_matches_reference() -> Result<()> {
     run::<f32>(1e-5)?;
     run::<half::f16>(1e-2)
 }
+
+fn test_sdpa_decode_and_gemm_bias_impl<B: Backend>(dev: &B) -> Result<()> {
+    let det = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| (((i * 17 + seed * 31) % 29) as f32 - 14.0) * 0.05).collect()
+    };
+
+    // 1. sdpa_decode across d=64, d=128, and generic d=40 (with & without mask, b=2).
+    for &(b, h, kv, d) in &[(1, 4, 23, 64), (2, 2, 19, 128), (1, 3, 15, 40)] {
+        let q = Tensor::from_vec(det(b * h * d, 1), (b, 1, h, d), dev)?;
+        let k = Tensor::from_vec(det(b * kv * h * d, 2), (b, kv, h, d), dev)?;
+        let v = Tensor::from_vec(det(b * kv * h * d, 3), (b, kv, h, d), dev)?;
+        let mask_v: Vec<f32> =
+            (0..kv).map(|j| if j + 2 >= kv { f32::NEG_INFINITY } else { 0.0 }).collect();
+        let mask = Tensor::from_vec(mask_v, (kv,), dev)?;
+        let scale = 1.0 / (d as f32).sqrt();
+
+        let kv_k = TensorView::from(&k);
+        let kv_v = TensorView::from(&v);
+        let got = q.sdpa_decode(&kv_k, &kv_v, Some(&mask), scale)?.to_vec()?;
+
+        // Reference via composed ops.
+        let qt = q.transpose(1, 2)?;
+        let kt = k.transpose(1, 2)?;
+        let vt = v.transpose(1, 2)?;
+        let scores =
+            qt.matmul_t(&kt)?.scale(scale)?.broadcast_add(&mask.reshape((1, 1, 1, kv))?)?;
+        let want = scores.softmax()?.matmul(&vt)?.transpose(1, 2)?.contiguous()?.to_vec()?;
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-4, "sdpa_decode d={d}: {g} vs {w}");
+        }
+    }
+
+    // 2. matmul_t_add_bias for m=1 (GEMV), m=16, k=1024, n=64 (skinny split-K GEMM), and standard GEMM.
+    for &(m, k, n) in &[(1, 128, 64), (16, 1024, 64), (33, 96, 48)] {
+        let x = Tensor::from_vec(det(m * k, 4), (m, k), dev)?;
+        let w = Tensor::from_vec(det(n * k, 5), (n, k), dev)?;
+        let bias = Tensor::from_vec(det(n, 6), (n,), dev)?;
+        let got = xn::ops::matmul_t_add_bias(&x, &w, &bias)?.to_vec()?;
+        let want = x.matmul_t(&w)?.broadcast_add(&bias)?.to_vec()?;
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-3, "matmul_t_add_bias ({m},{k},{n}): {g} vs {w}");
+        }
+    }
+
+    Ok(())
+}
+test_all_backends!(test_sdpa_decode_and_gemm_bias, test_sdpa_decode_and_gemm_bias_impl);

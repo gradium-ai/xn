@@ -931,3 +931,54 @@ pub fn matmul_t<T: WithDTypeF, B: Backend, L: TensorOrView<T, B>, R: TensorOrVie
 ) -> Result<Tensor<T, B>> {
     matmul_with_t(lhs, rhs, true)
 }
+
+#[tracing::instrument(skip_all)]
+pub fn matmul_t_add_bias<
+    T: WithDTypeF,
+    B: Backend,
+    L: TensorOrView<T, B>,
+    R: TensorOrView<T, B>,
+>(
+    lhs: &L,
+    rhs: &R,
+    bias: &Tensor<T, B>,
+) -> Result<Tensor<T, B>> {
+    if lhs.shape().rank() < 2 || rhs.shape().rank() < 2 {
+        return Err(Error::MatmulShapeMismatch {
+            lhs: lhs.shape().clone(),
+            rhs: rhs.shape().clone(),
+            msg: "matmul requires at least 2D tensors",
+        }
+        .bt());
+    }
+    let lhs_dims = lhs.dims();
+    let rhs_dims = rhs.dims();
+    let lhs_m = lhs_dims[lhs_dims.len() - 2];
+    let lhs_k = lhs_dims[lhs_dims.len() - 1];
+    let (rhs_k, rhs_n) = (rhs_dims[rhs_dims.len() - 1], rhs_dims[rhs_dims.len() - 2]);
+    if lhs_k != rhs_k {
+        return Err(Error::MatmulShapeMismatch {
+            lhs: lhs.shape().clone(),
+            rhs: rhs.shape().clone(),
+            msg: "inner dimensions do not match in matmul",
+        }
+        .bt());
+    }
+    let lhs_batch = &lhs_dims[..lhs_dims.len() - 2];
+    let rhs_batch = &rhs_dims[..rhs_dims.len() - 2];
+    if !rhs_batch.is_empty() && lhs_batch != rhs_batch {
+        return Err(Error::MatmulShapeMismatch {
+            lhs: lhs.shape().clone(),
+            rhs: rhs.shape().clone(),
+            msg: "batch dimensions do not match in matmul",
+        }
+        .bt());
+    }
+    let mut target_shape = lhs_batch.to_vec();
+    target_shape.push(lhs_m);
+    target_shape.push(rhs_n);
+    let dev = lhs.device();
+    let result = unsafe { Tensor::<T, B>::alloc_uninit(target_shape, dev) }?;
+    let fused = result.matmul_bias_(lhs, rhs, true, Some(bias))?;
+    if fused { Ok(result) } else { result.broadcast_add(bias) }
+}
