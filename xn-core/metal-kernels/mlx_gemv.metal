@@ -21,6 +21,8 @@ using namespace metal;
 #define MLX_MTL_CONST static constant constexpr const
 #define MLX_MTL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
 
+constant bool has_bias [[function_constant(0)]];
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Matrix vector multiplication
 ///////////////////////////////////////////////////////////////////////////////
@@ -99,6 +101,7 @@ struct GEMVKernel {
       const device T* mat,
       const device T* in_vec,
       device T* out_vec,
+      const device T* bias,
       const constant int& in_vec_size,
       const constant int& out_vec_size,
       const constant int& matrix_ld,
@@ -221,7 +224,11 @@ struct GEMVKernel {
     if (simdN == 0 && thrN == 0) {
       MLX_MTL_PRAGMA_UNROLL
       for (int tm = 0; tm < TM; tm++) {
-        out_vec[out_row + tm] = static_cast<T>(result[tm]);
+        T val = static_cast<T>(result[tm]);
+        if (has_bias) {
+          val = static_cast<T>(float(val) + float(bias[out_row + tm]));
+        }
+        out_vec[out_row + tm] = val;
       }
     }
   }
@@ -274,6 +281,7 @@ struct GEMVTKernel {
       const device T* mat,
       const device T* in_vec,
       device T* out_vec,
+      const device T* bias,
       const constant int& in_vec_size,
       const constant int& out_vec_size,
       const constant int& marix_ld,
@@ -394,7 +402,11 @@ struct GEMVTKernel {
     if (cm == 0 && out_col < out_vec_size) {
       MLX_MTL_PRAGMA_UNROLL
       for (int j = 0; j < TN; j++) {
-        out_vec[out_col + j] = static_cast<T>(result[j]);
+        T val = static_cast<T>(result[j]);
+        if (has_bias) {
+          val = static_cast<T>(float(val) + float(bias[out_col + j]));
+        }
+        out_vec[out_col + j] = val;
       }
     }
   }
@@ -421,6 +433,7 @@ template <
     const constant int& matrix_ld [[buffer(5)]],
     const constant size_t& vector_batch_stride [[buffer(6)]],
     const constant size_t& matrix_batch_stride [[buffer(7)]],
+    const device T* bias [[buffer(8), function_constant(has_bias)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -437,6 +450,7 @@ template <
       mat,
       in_vec,
       out_vec,
+      bias,
       in_vec_size,
       out_vec_size,
       matrix_ld,
@@ -464,6 +478,7 @@ template <
     const constant int& matrix_ld [[buffer(5)]],
     const constant size_t& vector_batch_stride [[buffer(6)]],
     const constant size_t& matrix_batch_stride [[buffer(7)]],
+    const device T* bias [[buffer(8), function_constant(has_bias)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
@@ -480,6 +495,7 @@ template <
       mat,
       in_vec,
       out_vec,
+      bias,
       in_vec_size,
       out_vec_size,
       matrix_ld,
@@ -506,6 +522,7 @@ template <
       const constant int& matrix_ld [[buffer(5)]],                           \
       const constant size_t& vector_batch_stride [[buffer(6)]],              \
       const constant size_t& matrix_batch_stride [[buffer(7)]],              \
+      const device itype* bias [[buffer(8), function_constant(has_bias)]],   \
       uint3 tid [[threadgroup_position_in_grid]],                            \
       uint3 lid [[thread_position_in_threadgroup]],                          \
       uint simd_gid [[simdgroup_index_in_threadgroup]],                      \

@@ -35,7 +35,7 @@ impl crate::Backend for Device {
             ptr,
             len,
             class,
-            gpu_used: std::sync::atomic::AtomicBool::new(false),
+            gpu_seq: std::sync::atomic::AtomicU64::new(0),
             device: dev.clone(),
             _t: PhantomData,
         })
@@ -59,17 +59,13 @@ impl crate::Backend for Device {
         if elem_bytes.iter().all(|&b| b == elem_bytes[0]) {
             return dst.device.record_fill(dst.buf(), elem_bytes[0], len * T::BYTE_SIZE);
         }
-        if dst.is_gpu_used() {
-            dst.device.flush("host fill")?;
-        }
+        dst.flush_if_used("host fill")?;
         dst.as_mut_slice()[..len].fill(elem);
         Ok(())
     }
 
     fn rand_uniform(dst: &mut Self::Storage<f32>, len: usize, lo: f32, up: f32) -> Result<()> {
-        if dst.is_gpu_used() {
-            dst.device.flush("rand_uniform")?;
-        }
+        dst.flush_if_used("rand_uniform")?;
         let range = up - lo;
         for v in dst.as_mut_slice()[..len].iter_mut() {
             *v = rand::random::<f32>() * range + lo;
@@ -83,9 +79,7 @@ impl crate::Backend for Device {
             Ok(d) => d,
             Err(e) => crate::bail!("failed to create normal distribution for randn: {e}"),
         };
-        if dst.is_gpu_used() {
-            dst.device.flush("randn")?;
-        }
+        dst.flush_if_used("randn")?;
         let mut rng = rand::rng();
         for v in dst.as_mut_slice()[..len].iter_mut() {
             *v = distr.sample(&mut rng);
@@ -121,9 +115,7 @@ impl crate::Backend for Device {
     }
 
     fn data<T: WithDType>(src: &Self::Storage<T>, len: usize) -> Result<std::borrow::Cow<'_, [T]>> {
-        if src.is_gpu_used() {
-            src.device.flush("readback")?;
-        }
+        src.flush_if_used("readback")?;
         Ok(std::borrow::Cow::Owned(src.as_slice()[..len].to_vec()))
     }
 
@@ -341,124 +333,27 @@ impl crate::Backend for Device {
         lhs_strides: (usize, usize),
         rhs_strides: (usize, usize),
     ) -> Result<()> {
+        if try_mlx_gemm(
+            dst,
+            lhs,
+            rhs,
+            None,
+            m,
+            n,
+            k,
+            lhs_b,
+            lhs_b_stride,
+            rhs_b_stride,
+            dst_strides,
+            lhs_strides,
+            rhs_strides,
+        )? {
+            return Ok(());
+        }
         let dt = dtype_suffix::<T>(&dst.device, "gemm")?;
         let (dst_cs, dst_rs) = dst_strides;
         let (lhs_cs, lhs_rs) = lhs_strides;
         let (rhs_cs, rhs_rs) = rhs_strides;
-        // MLX GEMV path for m == 1: `gemv` when each output reads a
-        // contiguous matrix row (matmul_t against row-major weights, the
-        // decode hot path), `gemv_t` when the matrix is contiguous along its
-        // output columns (plain matmul). The block-shape heuristic mirrors
-        // MLX's `matmul.cpp` and only picks instantiated specializations.
-        // Ineligible or unavailable cases fall through to the steel GEMM /
-        // local gemv below.
-        if m == 1 && dst.device.use_mlx_gemv && dst_rs == n && dst_cs == 1 && lhs_cs == 1 {
-            let vec_byte_off = lhs.1 * T::BYTE_SIZE;
-            let mat_byte_off = rhs.1 * T::BYTE_SIZE;
-            // (kernel name, matrix ld, outputs per threadgroup, group (y, z))
-            let sel = if rhs_rs == 1 {
-                let bm = if n >= 4096 { 8u64 } else { 4 };
-                let tm = if n < 4 { 1u64 } else { 4 };
-                let name = format!("gemv_{dt}_bm{bm}_bn1_sm1_sn32_tm{tm}_tn4");
-                Some((name, rhs_cs, bm * tm, (1u64, bm)))
-            } else if rhs_cs == 1 {
-                let (sm, sn) = if k >= 8192 && n >= 2048 { (4u64, 8u64) } else { (8, 4) };
-                let bn = if n >= 2048 {
-                    16u64
-                } else if n >= 512 {
-                    4
-                } else {
-                    2
-                };
-                let tn = if n < 4 { 1u64 } else { 4 };
-                let name = format!("gemv_t_{dt}_bm1_bn{bn}_sm{sm}_sn{sn}_tm4_tn{tn}");
-                Some((name, rhs_rs, bn * sn * tn, (bn, 1u64)))
-            } else {
-                None
-            };
-            if vec_byte_off % 16 == 0
-                && mat_byte_off % 16 == 0
-                && let Some((name, ld, n_out_per_tgp, (gy, gz))) = sel
-                && let Some(pipeline) = dst.device.get_mlx_gemv_pipeline(&name)
-            {
-                let n_tgp = (n as u64).div_ceil(n_out_per_tgp);
-                return dst.device.dispatch_mlx_gemv(
-                    &pipeline,
-                    &name,
-                    (rhs.0.buf(), mat_byte_off as u64),
-                    (lhs.0.buf(), vec_byte_off as u64),
-                    dst.buf(),
-                    (k as i32, n as i32, ld as i32),
-                    (lhs_b_stride as u64, rhs_b_stride as u64),
-                    (n_tgp, 1, lhs_b as u64),
-                    (32, gy, gz),
-                );
-            }
-        }
-        // MLX steel GEMM path (simdgroup-matrix kernels), much faster than the
-        // plain tiled kernel. It needs a contiguous row-major dst and a unit
-        // minor stride on each input (the nn/nt/tn/tt layouts, with a free
-        // leading dimension). Buffer byte offsets are kept 16-byte aligned for
-        // the vectorized block loaders. Anything else falls through to the
-        // generic kernels.
-        if (m > 1 || rhs_rs != 1) && dst_rs == n && dst_cs == 1 {
-            // (leading dimension, transposed) when the layout is compatible.
-            let a_layout = if lhs_cs == 1 {
-                Some((lhs_rs, "n"))
-            } else if lhs_rs == 1 {
-                Some((lhs_cs, "t"))
-            } else {
-                None
-            };
-            let b_layout = if rhs_cs == 1 {
-                Some((rhs_rs, "n"))
-            } else if rhs_rs == 1 {
-                Some((rhs_cs, "t"))
-            } else {
-                None
-            };
-            let a_byte_off = lhs.1 * T::BYTE_SIZE;
-            let b_byte_off = rhs.1 * T::BYTE_SIZE;
-            if let (Some((lda, ta)), Some((ldb, tb))) = (a_layout, b_layout)
-                && a_byte_off % 16 == 0
-                && b_byte_off % 16 == 0
-            {
-                let aligned =
-                    (m.is_multiple_of(MLX_BM), n.is_multiple_of(MLX_BN), k.is_multiple_of(MLX_BK));
-                let trans = format!("{ta}{tb}");
-                if let Some(pipeline) =
-                    dst.device.get_mlx_gemm_pipeline(&trans, dt, aligned, lhs_b > 1)
-                {
-                    let (tiles_n, tiles_m) = (n.div_ceil(MLX_BN), m.div_ceil(MLX_BM));
-                    let params = MlxGemmParams {
-                        m: m as i32,
-                        n: n as i32,
-                        k: k as i32,
-                        lda: lda as i32,
-                        ldb: ldb as i32,
-                        ldd: n as i32,
-                        tiles_n: tiles_n as i32,
-                        tiles_m: tiles_m as i32,
-                        batch_stride_a: lhs_b_stride as isize,
-                        batch_stride_b: rhs_b_stride as isize,
-                        batch_stride_d: (m * n) as isize,
-                        swizzle_log: 0,
-                        gemm_k_iterations_aligned: (k / MLX_BK) as i32,
-                        batch_ndim: 1,
-                    };
-                    return dst.device.dispatch_mlx_gemm(
-                        &pipeline,
-                        (lhs.0.buf(), a_byte_off as u64),
-                        (rhs.0.buf(), b_byte_off as u64),
-                        dst.buf(),
-                        &params,
-                        lhs_b as i32,
-                        &[lhs_b_stride as isize, rhs_b_stride as isize],
-                        (tiles_n as u64, tiles_m as u64, lhs_b as u64),
-                    );
-                }
-            }
-        }
         let push = Pc::new()
             .usize(m)
             .usize(n)
@@ -486,6 +381,38 @@ impl crate::Backend for Device {
             let groups = (div_ceil(n, TILE), div_ceil(m, TILE), lhs_b as u32);
             dst.device.dispatch_nd(&format!("gemm_tiled_{dt}"), &buffers, &push, groups)
         }
+    }
+
+    fn gemm_bias<T: WithDType>(
+        dst: &mut Self::Storage<T>,
+        lhs: (&Self::Storage<T>, usize),
+        rhs: (&Self::Storage<T>, usize),
+        bias: &Self::Storage<T>,
+        m: usize,
+        n: usize,
+        k: usize,
+        lhs_b: usize,
+        lhs_b_stride: usize,
+        rhs_b_stride: usize,
+        dst_strides: (usize, usize),
+        lhs_strides: (usize, usize),
+        rhs_strides: (usize, usize),
+    ) -> Result<bool> {
+        try_mlx_gemm(
+            dst,
+            lhs,
+            rhs,
+            Some(bias),
+            m,
+            n,
+            k,
+            lhs_b,
+            lhs_b_stride,
+            rhs_b_stride,
+            dst_strides,
+            lhs_strides,
+            rhs_strides,
+        )
     }
 
     fn index_select<T: WithDType>(
@@ -638,19 +565,40 @@ impl crate::Backend for Device {
         if numel == 0 {
             return Ok(());
         }
+        // Collapse size-1 and adjacent contiguous dimensions to minimize shader division/modulo.
+        let mut c_dims = [0u32; 8];
+        let mut c_strides = [0u32; 8];
+        let mut nd = 0usize;
+        for (&d, &s) in dims.iter().zip(src_strides.iter()) {
+            if d == 1 {
+                continue;
+            }
+            if nd > 0 && c_strides[nd - 1] as usize == s * d {
+                c_dims[nd - 1] *= d as u32;
+                c_strides[nd - 1] = s as u32;
+                continue;
+            }
+            if nd >= 8 {
+                crate::bail!("metal: copy_strided supports at most 8 collapsed dims");
+            }
+            c_dims[nd] = d as u32;
+            c_strides[nd] = s as u32;
+            nd += 1;
+        }
         let dt = any_suffix::<T>();
-        let info: Vec<u32> = dims.iter().chain(src_strides.iter()).map(|&v| v as u32).collect();
-        let scratch = dst.device.scratch_u32(&info)?;
-        let push = Pc::new().usize(numel).usize(dims.len()).usize(src_offset);
-        let res = dst.device.dispatch(
+        let mut push = Pc::new().usize(numel).usize(nd).usize(src_offset);
+        for d in c_dims {
+            push = push.u32(d);
+        }
+        for s in c_strides {
+            push = push.u32(s);
+        }
+        dst.device.dispatch(
             &format!("copy_strided_{dt}"),
-            &[src.buf(), dst.buf(), &scratch.buffer],
+            &[src.buf(), dst.buf()],
             &push,
             div_ceil(numel, WORKGROUP_SIZE),
-        );
-        // Only defer after the dispatch is recorded (see defer_free).
-        dst.device.defer_free(scratch);
-        res
+        )
     }
 
     fn scatter_set<T: WithDType>(
@@ -691,24 +639,110 @@ impl crate::Backend for Device {
         if numel == 0 {
             return Ok(());
         }
+        // Collapse size-1 and adjacent contiguous dimensions before sending inline push constants.
+        let mut c_dims = [0u32; 8];
+        let mut c_ls = [0u32; 8];
+        let mut c_rs = [0u32; 8];
+        let mut nd = 0usize;
+        for i in 0..dst_shape.len() {
+            let d = dst_shape[i];
+            if d == 1 {
+                continue;
+            }
+            let l = lhs_strides[i];
+            let r = rhs_strides[i];
+            if nd > 0
+                && c_ls[nd - 1] as usize == l * d
+                && c_rs[nd - 1] as usize == r * d
+            {
+                c_dims[nd - 1] *= d as u32;
+                c_ls[nd - 1] = l as u32;
+                c_rs[nd - 1] = r as u32;
+                continue;
+            }
+            if nd >= 8 {
+                crate::bail!("metal: broadcast_binary supports at most 8 collapsed dims");
+            }
+            c_dims[nd] = d as u32;
+            c_ls[nd] = l as u32;
+            c_rs[nd] = r as u32;
+            nd += 1;
+        }
         let dt = any_suffix::<T>();
-        let info: Vec<u32> = dst_shape
-            .iter()
-            .chain(lhs_strides.iter())
-            .chain(rhs_strides.iter())
-            .map(|&v| v as u32)
-            .collect();
-        let scratch = dst.device.scratch_u32(&info)?;
-        let push = Pc::new().usize(numel).usize(dst_shape.len()).u32(binary_op_code(op));
-        let res = dst.device.dispatch(
+        if nd == 1 && c_ls[0] == 1 && c_rs[0] == 1 {
+            // Contiguous elementwise binary op: skip broadcast indexing entirely.
+            let push = Pc::new().usize(numel).u32(binary_op_code(op));
+            return dst.device.dispatch(
+                &format!("binary_{dt}"),
+                &[lhs.buf(), rhs.buf(), dst.buf()],
+                &push,
+                div_ceil(numel, WORKGROUP_SIZE),
+            );
+        }
+        let mut push = Pc::new().usize(numel).usize(nd).u32(binary_op_code(op));
+        for d in c_dims {
+            push = push.u32(d);
+        }
+        for l in c_ls {
+            push = push.u32(l);
+        }
+        for r in c_rs {
+            push = push.u32(r);
+        }
+        dst.device.dispatch(
             &format!("broadcast_{dt}"),
-            &[lhs.buf(), rhs.buf(), dst.buf(), &scratch.buffer],
+            &[lhs.buf(), rhs.buf(), dst.buf()],
             &push,
             div_ceil(numel, WORKGROUP_SIZE),
-        );
-        // Only defer after the dispatch is recorded (see defer_free).
-        dst.device.defer_free(scratch);
-        res
+        )
+    }
+
+    const FUSED_SDPA_DECODE: bool = true;
+    const SDPA_MAX_HEAD_DIM: usize = 256;
+
+    fn sdpa_decode<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        (q, q_off): (&Self::Storage<T>, usize),
+        (k, k_off): (&Self::Storage<T>, usize),
+        (v, v_off): (&Self::Storage<T>, usize),
+        mask: Option<(&Self::Storage<T>, usize, usize)>,
+        kv_batch_stride: usize,
+        b: usize,
+        h: usize,
+        d: usize,
+        kv: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if d > 256 {
+            crate::bail!("metal sdpa_decode: head dim {d} exceeds 256");
+        }
+        if kv == 0 {
+            crate::bail!("metal sdpa_decode: empty kv");
+        }
+        let dt = dtype_suffix::<T>(&dst.device, "sdpa_decode")?;
+        let (mask_buf, mask_off, mask_bs, has_mask) = match mask {
+            Some((m, off, bs)) => (m.buf(), off, bs, 1u32),
+            // Bind `q` as a valid dummy buffer when no mask is provided; kernel never reads it.
+            None => (q.buf(), 0, 0, 0u32),
+        };
+        let push = Pc::new()
+            .usize(q_off)
+            .usize(k_off)
+            .usize(v_off)
+            .usize(mask_off)
+            .usize(mask_bs)
+            .u32(has_mask)
+            .usize(kv_batch_stride)
+            .usize(h)
+            .usize(d)
+            .usize(kv)
+            .f32(scale);
+        dst.device.dispatch(
+            &format!("sdpa_decode_{dt}"),
+            &[q.buf(), k.buf(), v.buf(), mask_buf, dst.buf()],
+            &push,
+            (b * h) as u32,
+        )
     }
 
     fn conv1d<T: WithDTypeF>(
@@ -815,13 +849,233 @@ impl crate::Backend for Device {
     }
 }
 
-/// `groups == 1` conv1d via im2col + GEMM + transpose (mirrors the CUDA and
-/// Vulkan backends): unfold `src` into `col` [batch, out_length, in_channels*kernel_size],
-/// multiply by the [out_channels, in_channels*kernel_size] weight matrix
-/// (matmul_t), then transpose the [batch, out_length, out_channels] GEMM
-/// result into dst's [batch, out_channels, out_length] layout. This trades
-/// conv1d's naive per-output-element gather loop for the MLX GEMM/GEMV path
-/// used everywhere else, at the cost of the `col` scratch buffer.
+/// Shared MLX GEMV / steel-GEMM dispatcher with optional fused 1D `[n]` column bias and
+/// f32 split-K for skinny large-K products. Returns `Ok(true)` if handled by MLX kernels.
+#[allow(clippy::too_many_arguments)]
+fn try_mlx_gemm<T: WithDType>(
+    dst: &mut Storage<T>,
+    lhs: (&Storage<T>, usize),
+    rhs: (&Storage<T>, usize),
+    bias: Option<&Storage<T>>,
+    m: usize,
+    n: usize,
+    k: usize,
+    lhs_b: usize,
+    lhs_b_stride: usize,
+    rhs_b_stride: usize,
+    dst_strides: (usize, usize),
+    lhs_strides: (usize, usize),
+    rhs_strides: (usize, usize),
+) -> Result<bool> {
+    let dt = dtype_suffix::<T>(&dst.device, "gemm")?;
+    let (dst_cs, dst_rs) = dst_strides;
+    let (lhs_cs, lhs_rs) = lhs_strides;
+    let (rhs_cs, rhs_rs) = rhs_strides;
+    // MLX GEMV path for m == 1 (decode hot path).
+    if m == 1 && dst.device.use_mlx_gemv && dst_rs == n && dst_cs == 1 && lhs_cs == 1 {
+        let vec_byte_off = lhs.1 * T::BYTE_SIZE;
+        let mat_byte_off = rhs.1 * T::BYTE_SIZE;
+        let sel = if rhs_rs == 1 {
+            let bm = if n >= 4096 { 8u64 } else { 4 };
+            let tm = if n < 4 { 1u64 } else { 4 };
+            let name = format!("gemv_{dt}_bm{bm}_bn1_sm1_sn32_tm{tm}_tn4");
+            Some((name, rhs_cs, bm * tm, (1u64, bm)))
+        } else if rhs_cs == 1 {
+            let (sm, sn) = if k >= 8192 && n >= 2048 { (4u64, 8u64) } else { (8, 4) };
+            let bn = if n >= 2048 {
+                16u64
+            } else if n >= 512 {
+                4
+            } else {
+                2
+            };
+            let tn = if n < 4 { 1u64 } else { 4 };
+            let name = format!("gemv_t_{dt}_bm1_bn{bn}_sm{sm}_sn{sn}_tm4_tn{tn}");
+            Some((name, rhs_rs, bn * sn * tn, (bn, 1u64)))
+        } else {
+            None
+        };
+        if vec_byte_off.is_multiple_of(16)
+            && mat_byte_off.is_multiple_of(16)
+            && let Some((name, ld, n_out_per_tgp, (gy, gz))) = sel
+            && let Some(pipeline) = dst.device.get_mlx_gemv_pipeline(&name, bias.is_some())
+        {
+            let n_tgp = (n as u64).div_ceil(n_out_per_tgp);
+            dst.device.dispatch_mlx_gemv(
+                &pipeline,
+                &name,
+                (rhs.0.buf(), mat_byte_off as u64),
+                (lhs.0.buf(), vec_byte_off as u64),
+                dst.buf(),
+                bias.map(|b| b.buf()),
+                (k as i32, n as i32, ld as i32),
+                (lhs_b_stride as u64, rhs_b_stride as u64),
+                (n_tgp, 1, lhs_b as u64),
+                (32, gy, gz),
+            )?;
+            return Ok(true);
+        }
+    }
+    // MLX steel GEMM path (simdgroup-matrix kernels).
+    if (m > 1 || rhs_rs != 1) && dst_rs == n && dst_cs == 1 {
+        let a_layout = if lhs_cs == 1 {
+            Some((lhs_rs, "n"))
+        } else if lhs_rs == 1 {
+            Some((lhs_cs, "t"))
+        } else {
+            None
+        };
+        let b_layout = if rhs_cs == 1 {
+            Some((rhs_rs, "n"))
+        } else if rhs_rs == 1 {
+            Some((rhs_cs, "t"))
+        } else {
+            None
+        };
+        let a_byte_off = lhs.1 * T::BYTE_SIZE;
+        let b_byte_off = rhs.1 * T::BYTE_SIZE;
+        if let (Some((lda, ta)), Some((ldb, tb))) = (a_layout, b_layout)
+            && a_byte_off.is_multiple_of(16)
+            && b_byte_off.is_multiple_of(16)
+        {
+            let (bm, bn, bk) = if m <= 16 || n <= 16 {
+                let bk = if T::DTYPE == crate::DType::F32 && k.is_multiple_of(32) && k >= 256 {
+                    32usize
+                } else {
+                    16usize
+                };
+                (16usize, 16usize, bk)
+            } else {
+                (MLX_BM, MLX_BN, MLX_BK)
+            };
+            let (tiles_n, tiles_m) = (n.div_ceil(bn), m.div_ceil(bm));
+            let trans = format!("{ta}{tb}");
+
+            // Split-K for f32 skinny large-K GEMMs where output tiles alone under-occupy the GPU.
+            // Restricted to f32 so intermediate partial sums incur zero extra quantization rounding.
+            if T::DTYPE == crate::DType::F32 && lhs_b == 1 && tiles_m * tiles_n <= 32 && k >= 512 {
+                let split_k = [8usize, 7, 4, 2].into_iter().find(|&s| {
+                    k.is_multiple_of(bk * s) && k / s >= 128 && m * n * s <= 256 * 1024
+                });
+                if let Some(s) = split_k {
+                    let k_part = k / s;
+                    let a_k_stride = if ta == "n" { 1 } else { lda };
+                    let b_k_stride = if tb == "n" { ldb } else { 1 };
+                    let a_bstride = k_part * a_k_stride;
+                    let b_bstride = k_part * b_k_stride;
+                    if (a_bstride * T::BYTE_SIZE).is_multiple_of(16)
+                        && (b_bstride * T::BYTE_SIZE).is_multiple_of(16)
+                        && let Some(pipeline) = dst.device.get_mlx_gemm_pipeline(
+                            &trans,
+                            dt,
+                            (bm, bn, bk),
+                            (m.is_multiple_of(bm), n.is_multiple_of(bn), true),
+                            false,
+                            false,
+                        )
+                    {
+                        let mn = m * n;
+                        let partial = unsafe {
+                            <Device as crate::Backend>::alloc_uninit::<T>(s * mn, &dst.device)?
+                        };
+                        let params = MlxGemmParams {
+                            m: m as i32,
+                            n: n as i32,
+                            k: k_part as i32,
+                            lda: lda as i32,
+                            ldb: ldb as i32,
+                            ldd: n as i32,
+                            tiles_n: tiles_n as i32,
+                            tiles_m: tiles_m as i32,
+                            batch_stride_a: a_bstride as isize,
+                            batch_stride_b: b_bstride as isize,
+                            batch_stride_d: mn as isize,
+                            swizzle_log: 0,
+                            gemm_k_iterations_aligned: (k_part / bk) as i32,
+                            batch_ndim: 1,
+                        };
+                        dst.device.dispatch_mlx_gemm(
+                            &pipeline,
+                            (lhs.0.buf(), a_byte_off as u64),
+                            (rhs.0.buf(), b_byte_off as u64),
+                            None,
+                            partial.buf(),
+                            &params,
+                            s as i32,
+                            &[a_bstride as isize, b_bstride as isize, 0],
+                            (tiles_n as u64, tiles_m as u64, s as u64),
+                        )?;
+                        let (bias_buf, bias_mode) = match bias {
+                            Some(b) => (b.buf(), 1u32),
+                            None => (partial.buf(), 0u32),
+                        };
+                        let push = Pc::new().usize(mn).usize(n).usize(s).u32(bias_mode);
+                        dst.device.dispatch(
+                            "splitk_reduce_f32",
+                            &[partial.buf(), bias_buf, dst.buf()],
+                            &push,
+                            div_ceil(mn, WORKGROUP_SIZE),
+                        )?;
+                        return Ok(true);
+                    }
+                }
+            }
+
+            let aligned = (m.is_multiple_of(bm), n.is_multiple_of(bn), k.is_multiple_of(bk));
+            if let Some(pipeline) = dst.device.get_mlx_gemm_pipeline(
+                &trans,
+                dt,
+                (bm, bn, bk),
+                aligned,
+                lhs_b > 1,
+                bias.is_some(),
+            ) {
+                let params = MlxGemmParams {
+                    m: m as i32,
+                    n: n as i32,
+                    k: k as i32,
+                    lda: lda as i32,
+                    ldb: ldb as i32,
+                    ldd: n as i32,
+                    tiles_n: tiles_n as i32,
+                    tiles_m: tiles_m as i32,
+                    batch_stride_a: lhs_b_stride as isize,
+                    batch_stride_b: rhs_b_stride as isize,
+                    batch_stride_d: (m * n) as isize,
+                    swizzle_log: 0,
+                    gemm_k_iterations_aligned: (k / bk) as i32,
+                    batch_ndim: 1,
+                };
+                let addmm = MlxGemmAddMMParams {
+                    ldc: 0,
+                    fdc: 1,
+                    batch_stride_c: 0,
+                    alpha: 1.0,
+                    beta: 1.0,
+                };
+                dst.device.dispatch_mlx_gemm(
+                    &pipeline,
+                    (lhs.0.buf(), a_byte_off as u64),
+                    (rhs.0.buf(), b_byte_off as u64),
+                    bias.map(|b| (b.buf(), &addmm)),
+                    dst.buf(),
+                    &params,
+                    lhs_b as i32,
+                    &[lhs_b_stride as isize, rhs_b_stride as isize, 0],
+                    (tiles_n as u64, tiles_m as u64, lhs_b as u64),
+                )?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// `groups == 1` conv1d via im2col + GEMM directly into `[batch, out_channels, out_length]`:
+/// unfold `src` into `col` `[batch, in_channels * kernel_size, out_length]` (skipped for
+/// pointwise `k == 1, stride == 1, padding == 0` where `src` already has that exact layout),
+/// then compute `kernel [out_channels, k] @ col [k, out_length] -> dst [out_channels, out_length]`
+/// with no trailing transpose and no intermediate `result` buffer.
 #[allow(clippy::too_many_arguments)]
 fn conv1d_im2col<T: WithDTypeF>(
     dst: &mut Storage<T>,
@@ -839,9 +1093,27 @@ fn conv1d_im2col<T: WithDTypeF>(
 ) -> Result<()> {
     let dev = dst.device.clone();
     let k = in_channels * kernel_size;
+    let pointwise = kernel_size == 1 && stride == 1 && padding == 0;
+
+    if pointwise {
+        return <Device as crate::Backend>::gemm(
+            dst,
+            (kernel, 0),
+            (src, 0),
+            out_channels,
+            out_length,
+            k,
+            batch,
+            0,
+            k * out_length,
+            (1, out_length),
+            (1, k),
+            (1, out_length),
+        );
+    }
 
     let col =
-        unsafe { <Device as crate::Backend>::alloc_uninit::<T>(batch * out_length * k, &dev)? };
+        unsafe { <Device as crate::Backend>::alloc_uninit::<T>(batch * k * out_length, &dev)? };
     let push = Pc::new()
         .usize(batch)
         .usize(in_channels)
@@ -855,38 +1127,28 @@ fn conv1d_im2col<T: WithDTypeF>(
         "im2col1d_f32",
         &[col.buf(), src.buf()],
         &push,
-        div_ceil(batch * out_length * k, WORKGROUP_SIZE),
+        div_ceil(batch * k * out_length, WORKGROUP_SIZE),
     )?;
 
-    // result[b, l, oc] = sum_k col[b, l, k] * kernel[oc, k]
-    let mut result = unsafe {
-        <Device as crate::Backend>::alloc_uninit::<T>(batch * out_length * out_channels, &dev)?
-    };
+    // dst[b, oc, l] = sum_k kernel[oc, k] * col[b, k, l]
     <Device as crate::Backend>::gemm(
-        &mut result,
-        (&col, 0),
+        dst,
         (kernel, 0),
-        out_length,
+        (&col, 0),
         out_channels,
+        out_length,
         k,
         batch,
-        out_length * k,
         0,
-        (1, out_channels),
+        k * out_length,
+        (1, out_length),
         (1, k),
-        (k, 1),
-    )?;
-
-    // [batch, out_length, out_channels] -> dst's [batch, out_channels, out_length].
-    <Device as crate::Backend>::transpose(dst, &result, 1, 2, &[batch, out_length, out_channels])
+        (1, out_length),
+    )
 }
 
-/// `groups == 1`, no padding/output_padding conv_transpose1d via transpose +
-/// GEMM + col2im (mirrors the CUDA and Vulkan backends): transpose `src` to
-/// [batch, length, in_channels], multiply by the [in_channels, out_channels*kernel_size]
-/// weight matrix to get `col` [batch, length, out_channels*kernel_size], then
-/// fold `col` into dst via col2im's gather (each output position sums the
-/// compatible (input position, kernel offset) pairs directly, no atomics).
+/// `groups == 1`, no padding/output_padding conv_transpose1d via GEMM (reading `src` directly
+/// transposed via strides, avoiding a separate transpose dispatch + scratch buffer) + col2im.
 #[allow(clippy::too_many_arguments)]
 fn conv_transpose1d_col2im<T: WithDTypeF>(
     dst: &mut Storage<T>,
@@ -903,16 +1165,17 @@ fn conv_transpose1d_col2im<T: WithDTypeF>(
     let dev = dst.device.clone();
     let n = out_channels * kernel_size;
 
-    let mut src_t =
-        unsafe { <Device as crate::Backend>::alloc_uninit::<T>(batch * length * in_channels, &dev)? };
-    <Device as crate::Backend>::transpose(&mut src_t, src, 1, 2, &[batch, in_channels, length])?;
+    // `src` is [batch, in_channels, length]. Reading it as [batch, length, in_channels]:
+    // when `length == 1`, it is already contiguous row-major (hits MLX GEMV); otherwise
+    // strides `(length, 1)` let MLX GEMM read it transposed (`ta = "t"`) with zero copy.
+    let lhs_strides = if length == 1 { (1, in_channels) } else { (length, 1) };
 
-    // col[b, l, j] = sum_c src_t[b, l, c] * kernel[c, j]
+    // col[b, l, j] = sum_c src[b, c, l] * kernel[c, j]
     let mut col =
         unsafe { <Device as crate::Backend>::alloc_uninit::<T>(batch * length * n, &dev)? };
     <Device as crate::Backend>::gemm(
         &mut col,
-        (&src_t, 0),
+        (src, 0),
         (kernel, 0),
         length,
         n,
@@ -921,7 +1184,7 @@ fn conv_transpose1d_col2im<T: WithDTypeF>(
         length * in_channels,
         0,
         (1, n),
-        (1, in_channels),
+        lhs_strides,
         (1, n),
     )?;
 
@@ -978,3 +1241,4 @@ impl Device {
         )
     }
 }
+

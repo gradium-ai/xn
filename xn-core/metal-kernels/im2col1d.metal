@@ -1,8 +1,10 @@
 // Im2Col for 1D convolution (f32), groups == 1 only.
-//   src: [batch, in_channels, in_len]
-//   dst (col): [batch, out_length, in_channels * kernel_size]
-// One thread per output element; dst is written in its natural flat order so
-// gid doubles as the destination index directly.
+//   src:       [batch, in_channels, in_len]
+//   dst (col): [batch, in_channels * kernel_size, out_length]
+//
+// Putting `out_length` innermost makes both `dst[gid]` writes and stride-1 `src` reads
+// coalesced across consecutive threads, and lets `kernel [out_c, in_c*K] @ col [in_c*K, out_len]`
+// write directly into `[batch, out_c, out_len]` with no trailing transpose.
 
 struct Im2Col1dPc {
     uint batch;
@@ -22,13 +24,13 @@ kernel void im2col1d(
     uint gid [[thread_position_in_grid]]
 ) {
     uint ck = pc.in_channels * pc.kernel_size;
-    uint total = pc.batch * pc.out_length * ck;
+    uint total = pc.batch * ck * pc.out_length;
     if (gid >= total) return;
 
-    uint ck_idx = gid % ck;
-    uint tmp = gid / ck;
-    uint l = tmp % pc.out_length;
-    uint b = tmp / pc.out_length;
+    uint l = gid % pc.out_length;
+    uint tmp = gid / pc.out_length;
+    uint ck_idx = tmp % ck;
+    uint b = tmp / ck;
 
     uint k_idx = ck_idx % pc.kernel_size;
     uint c_idx = ck_idx / pc.kernel_size;

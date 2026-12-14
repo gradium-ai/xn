@@ -167,6 +167,27 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         rhs_strides: (usize, usize),
     ) -> Result<()>;
 
+    /// Optional fused GEMM + 1D column bias (`dst[..., i, j] = (lhs @ rhs)[..., i, j] + bias[j]`).
+    /// Returns `Ok(true)` when handled in one pass; `Ok(false)` falls back to `gemm` + `broadcast_add`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_bias<T: crate::WithDType>(
+        _dst: &mut Self::Storage<T>,
+        _lhs: (&Self::Storage<T>, usize),
+        _rhs: (&Self::Storage<T>, usize),
+        _bias: &Self::Storage<T>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _lhs_b: usize,
+        _lhs_b_stride: usize,
+        _rhs_b_stride: usize,
+        _dst_strides: (usize, usize),
+        _lhs_strides: (usize, usize),
+        _rhs_strides: (usize, usize),
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn index_select<T: crate::WithDType>(
         dst: &mut Self::Storage<T>,
         src: &Self::Storage<T>,

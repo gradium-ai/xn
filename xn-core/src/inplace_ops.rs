@@ -419,6 +419,19 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
         rhs: &R,
         rhs_t: bool,
     ) -> Result<()> {
+        let _ = self.matmul_bias_(lhs, rhs, rhs_t, None)?;
+        Ok(())
+    }
+
+    /// Like [`Self::matmul_`], optionally fusing a 1D `[n]` column bias via [`Backend::gemm_bias`].
+    /// Returns `Ok(true)` if `bias` was fused, `Ok(false)` if the caller still needs to add `bias`.
+    pub(crate) fn matmul_bias_<L: TensorOrView<T, B>, R: TensorOrView<T, B>>(
+        &self,
+        lhs: &L,
+        rhs: &R,
+        rhs_t: bool,
+        bias: Option<&Tensor<T, B>>,
+    ) -> Result<bool> {
         let lhs_dims = lhs.dims();
         let rhs_dims = rhs.dims();
 
@@ -548,6 +561,28 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
             } else {
                 (lhs_batch, rhs_b_stride, m, n, k, lhs_rs)
             };
+        if let Some(bias) = bias
+            && bias.dims() == [n]
+        {
+            let bias_data = bias.storage()?;
+            if B::gemm_bias(
+                &mut *dst,
+                (&*lhs_data, lhs_o),
+                (&*rhs_data, rhs_o),
+                &*bias_data,
+                m,
+                n,
+                k,
+                lhs_batch,
+                lhs_b_stride,
+                rhs_b_stride,
+                (dst_cs, dst_rs),
+                (lhs_cs, lhs_rs),
+                (rhs_cs, rhs_rs),
+            )? {
+                return Ok(true);
+            }
+        }
         B::gemm(
             &mut *dst,
             (&*lhs_data, lhs_o),
@@ -563,7 +598,7 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
             (rhs_cs, rhs_rs),
         )?;
 
-        Ok(())
+        Ok(false)
     }
 
     pub fn rope_(&self, src: &Self, cos: &Self, sin: &Self, pos: usize) -> Result<()> {
