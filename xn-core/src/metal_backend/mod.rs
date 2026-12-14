@@ -903,6 +903,12 @@ impl Device {
         Ok(())
     }
 
+    /// Submit any pending recorded commands without waiting for completion.
+    fn submit_async(&self) {
+        let mut ctx = self.ctx.lock().unwrap();
+        self.submit_locked(&mut ctx);
+    }
+
     /// Wait only until batch `target_seq` has completed, leaving later batches running on the GPU.
     fn flush_up_to(&self, target_seq: u64, reason: &'static str) -> Result<()> {
         if target_seq == 0
