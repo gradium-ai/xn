@@ -1405,6 +1405,33 @@ impl crate::Backend for crate::CpuDevice {
         }
     }
 
+    fn add_bias_1d_inplace<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        bias: &Self::Storage<T>,
+        batch: usize,
+        channels: usize,
+        length: usize,
+    ) -> Result<bool> {
+        let total = batch * channels * length;
+        if total == 0 {
+            return Ok(true);
+        }
+        let dst = &mut dst[..total];
+        let bias = &bias[..channels];
+        let add_row = |bc: usize, row: &mut [T]| {
+            let bval = bias[bc % channels];
+            for v in row.iter_mut() {
+                *v += bval;
+            }
+        };
+        if use_parallelism(total) {
+            crate::threadpool::par_chunks_mut(dst, length, add_row);
+        } else {
+            dst.chunks_mut(length).enumerate().for_each(|(bc, row)| add_row(bc, row));
+        }
+        Ok(true)
+    }
+
     const FUSED_SDPA_DECODE: bool = true;
     const SDPA_MAX_HEAD_DIM: usize = CPU_SDPA_MAX_HEAD_DIM;
 
@@ -1547,6 +1574,210 @@ impl crate::Backend for crate::CpuDevice {
             }
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm_modulate<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        src: &Self::Storage<T>,
+        weight: &Self::Storage<T>,
+        bias: &Self::Storage<T>,
+        ada: &Self::Storage<T>,
+        rows: usize,
+        cols: usize,
+        ada_stride: usize,
+        eps: f32,
+    ) -> Result<bool> {
+        if rows == 0 || cols == 0 {
+            return Ok(true);
+        }
+        let inv_cols = 1.0f32 / cols as f32;
+        let run_row = |r: usize, dst_row: &mut [T]| {
+            let src_row = &src[r * cols..(r + 1) * cols];
+            let ada_row = &ada[r * ada_stride..];
+            let shift = &ada_row[..cols];
+            let scale = &ada_row[cols..2 * cols];
+            let mut acc = [0.0f32; 8];
+            let (chunks, rem) = src_row.as_chunks::<8>();
+            for ch in chunks {
+                for i in 0..8 {
+                    acc[i] += WithDTypeF::to_f32(ch[i]);
+                }
+            }
+            let mut sum: f32 = acc.iter().sum();
+            for &x in rem {
+                sum += WithDTypeF::to_f32(x);
+            }
+            let mean = sum * inv_cols;
+            let mut vacc = [0.0f32; 8];
+            for ch in chunks {
+                for i in 0..8 {
+                    let d = WithDTypeF::to_f32(ch[i]) - mean;
+                    vacc[i] += d * d;
+                }
+            }
+            let mut var_sum: f32 = vacc.iter().sum();
+            for &x in rem {
+                let d = WithDTypeF::to_f32(x) - mean;
+                var_sum += d * d;
+            }
+            let inv_std = 1.0f32 / (var_sum * inv_cols + eps).sqrt();
+            for i in 0..cols {
+                let ln = (WithDTypeF::to_f32(src_row[i]) - mean)
+                    * inv_std
+                    * WithDTypeF::to_f32(weight[i])
+                    + WithDTypeF::to_f32(bias[i]);
+                let s = WithDTypeF::to_f32(scale[i]) + 1.0f32;
+                dst_row[i] = T::from_f32(ln * s + WithDTypeF::to_f32(shift[i]));
+            }
+        };
+        let dst_slice = &mut dst[..rows * cols];
+        if use_parallelism(rows * cols) {
+            crate::threadpool::par_chunks_mut(dst_slice, cols, run_row);
+        } else {
+            for (r, row) in dst_slice.chunks_exact_mut(cols).enumerate() {
+                run_row(r, row);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gated_residual<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        x: &Self::Storage<T>,
+        h: &Self::Storage<T>,
+        ada: &Self::Storage<T>,
+        rows: usize,
+        cols: usize,
+        ada_stride: usize,
+        gate_offset: usize,
+    ) -> Result<bool> {
+        if rows == 0 || cols == 0 {
+            return Ok(true);
+        }
+        let run_row = |r: usize, dst_row: &mut [T]| {
+            let xr = &x[r * cols..(r + 1) * cols];
+            let hr = &h[r * cols..(r + 1) * cols];
+            let gr = &ada[r * ada_stride + gate_offset..r * ada_stride + gate_offset + cols];
+            for i in 0..cols {
+                dst_row[i] = T::from_f32(
+                    WithDTypeF::to_f32(xr[i])
+                        + WithDTypeF::to_f32(hr[i]) * WithDTypeF::to_f32(gr[i]),
+                );
+            }
+        };
+        let dst_slice = &mut dst[..rows * cols];
+        if use_parallelism(rows * cols) {
+            crate::threadpool::par_chunks_mut(dst_slice, cols, run_row);
+        } else {
+            for (r, row) in dst_slice.chunks_exact_mut(cols).enumerate() {
+                run_row(r, row);
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_rope_cache<T: WithDTypeF>(
+        q_out: &mut Self::Storage<T>,
+        k_cache: &mut Self::Storage<T>,
+        v_cache: &mut Self::Storage<T>,
+        qkv: &Self::Storage<T>,
+        cos: &Self::Storage<T>,
+        sin: &Self::Storage<T>,
+        b: usize,
+        t: usize,
+        h: usize,
+        d: usize,
+        cache_cap: usize,
+        offset: usize,
+        bhtd: bool,
+    ) -> Result<bool> {
+        let half_d = d / 2;
+        let hd = h * d;
+        for bi in 0..b {
+            for ti in 0..t {
+                let cs_base = ti * half_d;
+                let cos_row = &cos[cs_base..cs_base + half_d];
+                let sin_row = &sin[cs_base..cs_base + half_d];
+                let qkv_t = (bi * t + ti) * (3 * hd);
+                for hi in 0..h {
+                    let q_src = &qkv[qkv_t + hi * d..qkv_t + (hi + 1) * d];
+                    let k_src = &qkv[qkv_t + hd + hi * d..qkv_t + hd + (hi + 1) * d];
+                    let v_src = &qkv[qkv_t + 2 * hd + hi * d..qkv_t + 2 * hd + (hi + 1) * d];
+                    let (q_off, kv_off) = if bhtd {
+                        (
+                            ((bi * h + hi) * t + ti) * d,
+                            ((bi * h + hi) * cache_cap + (offset + ti)) * d,
+                        )
+                    } else {
+                        (
+                            ((bi * t + ti) * h + hi) * d,
+                            ((bi * cache_cap + (offset + ti)) * h + hi) * d,
+                        )
+                    };
+                    let q_dst = &mut q_out[q_off..q_off + d];
+                    let k_dst = &mut k_cache[kv_off..kv_off + d];
+                    let v_dst = &mut v_cache[kv_off..kv_off + d];
+                    for p in 0..half_d {
+                        let c = WithDTypeF::to_f32(cos_row[p]);
+                        let s = WithDTypeF::to_f32(sin_row[p]);
+                        let qa = WithDTypeF::to_f32(q_src[2 * p]);
+                        let qb = WithDTypeF::to_f32(q_src[2 * p + 1]);
+                        q_dst[2 * p] = T::from_f32(qa * c - qb * s);
+                        q_dst[2 * p + 1] = T::from_f32(qa * s + qb * c);
+                        let ka = WithDTypeF::to_f32(k_src[2 * p]);
+                        let kb = WithDTypeF::to_f32(k_src[2 * p + 1]);
+                        k_dst[2 * p] = T::from_f32(ka * c - kb * s);
+                        k_dst[2 * p + 1] = T::from_f32(ka * s + kb * c);
+                    }
+                    v_dst.copy_from_slice(v_src);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv_transpose1d_overlap_add<T: WithDTypeF>(
+        out: &mut Self::Storage<T>,
+        new_partial: &mut Self::Storage<T>,
+        y: &Self::Storage<T>,
+        prev_partial: &Self::Storage<T>,
+        bias: Option<&Self::Storage<T>>,
+        batch: usize,
+        channels: usize,
+        out_len: usize,
+        pt: usize,
+    ) -> Result<bool> {
+        let rows = batch * channels;
+        let y_len = out_len + pt;
+        let out_slice = &mut out[..rows * out_len];
+        let np_slice = &mut new_partial[..rows * pt];
+        for r in 0..rows {
+            let yr = &y[r * y_len..(r + 1) * y_len];
+            let ppr = &prev_partial[r * pt..(r + 1) * pt];
+            let outr = &mut out_slice[r * out_len..(r + 1) * out_len];
+            let npr = &mut np_slice[r * pt..(r + 1) * pt];
+            if let Some(b) = bias {
+                let bv = WithDTypeF::to_f32(b[r % channels]);
+                for i in 0..pt {
+                    outr[i] =
+                        T::from_f32(WithDTypeF::to_f32(yr[i]) + WithDTypeF::to_f32(ppr[i]) + bv);
+                }
+                for i in pt..out_len {
+                    outr[i] = T::from_f32(WithDTypeF::to_f32(yr[i]) + bv);
+                }
+            } else {
+                for i in 0..pt {
+                    outr[i] = T::from_f32(WithDTypeF::to_f32(yr[i]) + WithDTypeF::to_f32(ppr[i]));
+                }
+                outr[pt..out_len].copy_from_slice(&yr[pt..out_len]);
+            }
+            npr.copy_from_slice(&yr[out_len..y_len]);
+        }
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]

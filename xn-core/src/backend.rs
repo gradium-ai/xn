@@ -375,6 +375,19 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         groups: usize,
     ) -> Result<()>;
 
+    /// Optional in-place bias add for 1D convolutions: adds `bias[c]` to `dst[b, c, l]`
+    /// for `dst` shaped `[batch, channels, length]`. Returns `Ok(true)` if applied in-place,
+    /// or `Ok(false)` to let callers fall back to `broadcast_add`.
+    fn add_bias_1d_inplace<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _bias: &Self::Storage<T>,
+        _batch: usize,
+        _channels: usize,
+        _length: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Whether this backend implements [`Backend::sdpa_decode`]. When false, callers compose
     /// the operation from transpose/matmul/softmax instead.
     const FUSED_SDPA_DECODE: bool = false;
@@ -416,5 +429,79 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         _scale: f32,
     ) -> Result<()> {
         crate::bail!("sdpa_decode is not implemented for this backend")
+    }
+
+    /// Optional fused LayerNorm + adaLN modulate:
+    /// `dst[r, c] = (ln(src[r])[c] * weight[c] + bias[c]) * (1 + ada[r * ada_stride + cols + c]) + ada[r * ada_stride + c]`.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm_modulate<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _src: &Self::Storage<T>,
+        _weight: &Self::Storage<T>,
+        _bias: &Self::Storage<T>,
+        _ada: &Self::Storage<T>,
+        _rows: usize,
+        _cols: usize,
+        _ada_stride: usize,
+        _eps: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Optional fused adaLN gated residual:
+    /// `dst[r, c] = x[r, c] + h[r, c] * ada[r * ada_stride + gate_offset + c]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_residual<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _x: &Self::Storage<T>,
+        _h: &Self::Storage<T>,
+        _ada: &Self::Storage<T>,
+        _rows: usize,
+        _cols: usize,
+        _ada_stride: usize,
+        _gate_offset: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Optional fused packed-QKV split + interleaved RoPE on Q and K + direct KV-cache write.
+    /// `qkv` is `[b, t, 3 * h * d]`, `cos`/`sin` are `[t, d / 2]`.
+    /// When `bhtd == false`: `q_out` is `[b, t, h, d]`, caches are `[b, cache_cap, h, d]`.
+    /// When `bhtd == true`:  `q_out` is `[b, h, t, d]`, caches are `[b, h, cache_cap, d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_rope_cache<T: crate::WithDTypeF>(
+        _q_out: &mut Self::Storage<T>,
+        _k_cache: &mut Self::Storage<T>,
+        _v_cache: &mut Self::Storage<T>,
+        _qkv: &Self::Storage<T>,
+        _cos: &Self::Storage<T>,
+        _sin: &Self::Storage<T>,
+        _b: usize,
+        _t: usize,
+        _h: usize,
+        _d: usize,
+        _cache_cap: usize,
+        _offset: usize,
+        _bhtd: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Optional fused streaming ConvTranspose1d finalize (`pt <= out_len`):
+    /// `out[row, i] = y[row, i] + (i < pt ? prev_partial[row, i] : 0) + (bias ? bias[ch] : 0)`
+    /// `new_partial[row, i] = y[row, out_len + i]` for `i < pt`.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_transpose1d_overlap_add<T: crate::WithDTypeF>(
+        _out: &mut Self::Storage<T>,
+        _new_partial: &mut Self::Storage<T>,
+        _y: &Self::Storage<T>,
+        _prev_partial: &Self::Storage<T>,
+        _bias: Option<&Self::Storage<T>>,
+        _batch: usize,
+        _channels: usize,
+        _out_len: usize,
+        _pt: usize,
+    ) -> Result<bool> {
+        Ok(false)
     }
 }

@@ -68,7 +68,12 @@ const KERNEL_SRCS: &[&str] = &[
     include_str!("../../metal-kernels/col2im1d.metal"),
     include_str!("../../metal-kernels/cast.metal"),
     include_str!("../../metal-kernels/sdpa_decode.metal"),
+    include_str!("../../metal-kernels/add_bias_1d.metal"),
     include_str!("../../metal-kernels/splitk_reduce.metal"),
+    include_str!("../../metal-kernels/layernorm_modulate.metal"),
+    include_str!("../../metal-kernels/gated_residual.metal"),
+    include_str!("../../metal-kernels/qkv_rope_cache.metal"),
+    include_str!("../../metal-kernels/convtr_overlap_add.metal"),
 ];
 
 /// The dtype-generic kernels (integer arithmetic or pure data movement); only
@@ -127,7 +132,12 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
         "causality_mask" => (1, wg1d, Dt::Float),
         "scatter_set" => (3, wg1d, Dt::Any),
         "sdpa_decode" => (5, (256, 1, 1), Dt::Float),
+        "add_bias_1d" => (2, wg1d, Dt::Float),
         "splitk_reduce" => (3, wg1d, Dt::F32Only),
+        "layernorm_modulate" => (5, wg1d, Dt::Float),
+        "gated_residual" => (4, wg1d, Dt::Float),
+        "qkv_rope_cache" => (6, wg1d, Dt::Float),
+        "convtr_overlap_add" => (5, wg1d, Dt::Float),
         "gemm_tiled" => (3, (16, 16, 1), Dt::Float),
         "gemv" => (3, wg1d, Dt::Float),
         // conv kernels are f32-only; other dtypes must fail pipeline lookup.

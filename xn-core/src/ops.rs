@@ -266,6 +266,165 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
         Ok(result)
     }
 
+    /// Fused LayerNorm + adaLN modulate (`(ln(self) * w + b) * (1 + scale) + shift`), reading
+    /// `shift = ada[..., 0..cols]` and `scale = ada[..., cols..2*cols]` without splitting `ada`.
+    /// Returns `Ok(None)` if the backend does not implement the fused op.
+    pub fn layer_norm_modulate(
+        &self,
+        weight: &Self,
+        bias: &Self,
+        ada: &Self,
+        eps: f32,
+    ) -> Result<Option<Self>> {
+        let dims = self.dims();
+        let rank = dims.len();
+        if rank == 0 || ada.rank() != rank {
+            return Ok(None);
+        }
+        let cols = dims[rank - 1];
+        let ada_stride = ada.dims()[rank - 1];
+        if ada_stride < 2 * cols || dims[..rank - 1] != ada.dims()[..rank - 1] {
+            return Ok(None);
+        }
+        let rows: usize = dims[..rank - 1].iter().product::<usize>().max(1);
+        let result = unsafe { Tensor::alloc_uninit(self.shape.clone(), self.device()) }?;
+        let handled = {
+            let mut dst = result.storage_mut()?;
+            let src = self.storage()?;
+            let w = weight.storage()?;
+            let b = bias.storage()?;
+            let a = ada.storage()?;
+            B::layer_norm_modulate(&mut *dst, &*src, &*w, &*b, &*a, rows, cols, ada_stride, eps)?
+        };
+        Ok(handled.then_some(result))
+    }
+
+    /// Fused adaLN gated residual: `self + h * ada[..., gate_offset..gate_offset + cols]`.
+    /// Returns `Ok(None)` if the backend does not implement the fused op.
+    pub fn gated_residual(&self, h: &Self, ada: &Self, gate_offset: usize) -> Result<Option<Self>> {
+        let dims = self.dims();
+        let rank = dims.len();
+        if rank == 0 || h.dims() != dims || ada.rank() != rank {
+            return Ok(None);
+        }
+        let cols = dims[rank - 1];
+        let ada_stride = ada.dims()[rank - 1];
+        if gate_offset + cols > ada_stride || dims[..rank - 1] != ada.dims()[..rank - 1] {
+            return Ok(None);
+        }
+        let rows: usize = dims[..rank - 1].iter().product::<usize>().max(1);
+        let result = unsafe { Tensor::alloc_uninit(self.shape.clone(), self.device()) }?;
+        let handled = {
+            let mut dst = result.storage_mut()?;
+            let x = self.storage()?;
+            let hs = h.storage()?;
+            let a = ada.storage()?;
+            B::gated_residual(&mut *dst, &*x, &*hs, &*a, rows, cols, ada_stride, gate_offset)?
+        };
+        Ok(handled.then_some(result))
+    }
+
+    /// Fused split of packed `self` (`[b, t, 3 * h * d]`) + interleaved RoPE on Q and K +
+    /// direct write into `k_cache` and `v_cache` at position `offset`.
+    /// Returns `Ok(Some(q_out))` when handled (`[b, t, h, d]` if `!bhtd`, `[b, h, t, d]` if `bhtd`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_rope_cache(
+        &self,
+        k_cache: &Self,
+        v_cache: &Self,
+        cos: &Self,
+        sin: &Self,
+        h: usize,
+        d: usize,
+        offset: usize,
+        bhtd: bool,
+    ) -> Result<Option<Self>> {
+        let (b, t, three_hd) = self.dims3()?;
+        if three_hd != 3 * h * d || !d.is_multiple_of(2) {
+            return Ok(None);
+        }
+        let (c_t, c_half) = cos.dims2()?;
+        if c_t < t || c_half != d / 2 || sin.dims() != cos.dims() {
+            return Ok(None);
+        }
+        let cache_cap = if bhtd {
+            let (kb, kh, kcap, kd) = k_cache.dims4()?;
+            if kb != b || kh != h || kd != d || v_cache.dims() != k_cache.dims() {
+                return Ok(None);
+            }
+            kcap
+        } else {
+            let (kb, kcap, kh, kd) = k_cache.dims4()?;
+            if kb != b || kh != h || kd != d || v_cache.dims() != k_cache.dims() {
+                return Ok(None);
+            }
+            kcap
+        };
+        if offset + t > cache_cap {
+            return Ok(None);
+        }
+        let q_shape = if bhtd { (b, h, t, d) } else { (b, t, h, d) };
+        let q_out = unsafe { Tensor::alloc_uninit(q_shape, self.device()) }?;
+        let handled = {
+            let mut qs = q_out.storage_mut()?;
+            let mut ks = k_cache.storage_mut()?;
+            let mut vs = v_cache.storage_mut()?;
+            let qkvs = self.storage()?;
+            let coss = cos.storage()?;
+            let sins = sin.storage()?;
+            B::qkv_rope_cache(
+                &mut *qs, &mut *ks, &mut *vs, &*qkvs, &*coss, &*sins, b, t, h, d, cache_cap,
+                offset, bhtd,
+            )?
+        };
+        Ok(handled.then_some(q_out))
+    }
+
+    /// Fused streaming ConvTranspose1d overlap-add + crop + optional bias add (`pt <= out_len`).
+    /// `self` is `y [b, c, out_len + pt]`, `prev_partial` is `[b, c, pt]`.
+    /// Returns `Ok(Some((out, new_partial)))` if handled by the backend.
+    pub fn conv_transpose1d_overlap_add(
+        &self,
+        prev_partial: &Self,
+        bias: Option<&Self>,
+    ) -> Result<Option<(Self, Self)>> {
+        let (b, c, y_len) = self.dims3()?;
+        let (pb, pc, pt) = prev_partial.dims3()?;
+        if pb != b || pc != c || pt == 0 || y_len < 2 * pt {
+            return Ok(None);
+        }
+        let out_len = y_len - pt;
+        if let Some(bias) = bias
+            && bias.dims() != [c]
+        {
+            return Ok(None);
+        }
+        let out = unsafe { Tensor::alloc_uninit((b, c, out_len), self.device()) }?;
+        let new_partial = unsafe { Tensor::alloc_uninit((b, c, pt), self.device()) }?;
+        let handled = {
+            let mut out_s = out.storage_mut()?;
+            let mut np_s = new_partial.storage_mut()?;
+            let y_s = self.storage()?;
+            let pp_s = prev_partial.storage()?;
+            let bias_s = match bias {
+                Some(b) => Some(b.storage()?),
+                None => None,
+            };
+            B::conv_transpose1d_overlap_add(
+                &mut *out_s,
+                &mut *np_s,
+                &*y_s,
+                &*pp_s,
+                bias_s.as_deref(),
+                b,
+                c,
+                out_len,
+                pt,
+            )?
+        };
+        Ok(handled.then_some((out, new_partial)))
+    }
+
     #[tracing::instrument(skip_all)]
     pub fn rope(&self, cos: &Self, sin: &Self, pos: usize) -> Result<Self> {
         let result = unsafe { Tensor::alloc_uninit(self.shape.clone(), self.device()) }?;
@@ -479,9 +638,16 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
                     bias.shape()
                 );
             }
-            // Reshape bias to (1, out_channels, 1) for broadcasting
-            let bias = bias.reshape((1, out_channels, 1))?;
-            result = result.broadcast_add(&bias)?;
+            let applied = {
+                let mut dst = result.storage_mut()?;
+                let bias_data = bias.storage()?;
+                B::add_bias_1d_inplace(&mut *dst, &*bias_data, batch, out_channels, out_length)?
+            };
+            if !applied {
+                // Reshape bias to (1, out_channels, 1) for broadcasting
+                let bias = bias.reshape((1, out_channels, 1))?;
+                result = result.broadcast_add(&bias)?;
+            }
         }
 
         Ok(result)
@@ -535,9 +701,16 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
                     bias.shape()
                 );
             }
-            // Reshape bias to (1, out_channels, 1) for broadcasting
-            let bias = bias.reshape((1, out_channels, 1))?;
-            result = result.broadcast_add(&bias)?;
+            let applied = {
+                let mut dst = result.storage_mut()?;
+                let bias_data = bias.storage()?;
+                B::add_bias_1d_inplace(&mut *dst, &*bias_data, batch, out_channels, out_length)?
+            };
+            if !applied {
+                // Reshape bias to (1, out_channels, 1) for broadcasting
+                let bias = bias.reshape((1, out_channels, 1))?;
+                result = result.broadcast_add(&bias)?;
+            }
         }
 
         Ok(result)
