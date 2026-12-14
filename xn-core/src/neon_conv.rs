@@ -23,10 +23,14 @@ unsafe fn step<const L: i32, const R: usize, const V: usize>(
     w: &[float32x4_t; R],
 ) {
     unsafe {
-        let xv: [float32x4_t; V] = from_fn(|v| vld1q_f32(xp.add(4 * v)));
-        for r in 0..R {
-            for v in 0..V {
-                acc[r][v] = vfmaq_laneq_f32::<L>(acc[r][v], xv[v], w[r]);
+        // Load one input vector at a time across all `R` output channels so `xv` occupies a
+        // single NEON register, allowing `R = 6, V = 4` (24 accumulators + 6 weights + 1 input =
+        // 31 registers) without spilling.
+        #[allow(clippy::needless_range_loop)]
+        for v in 0..V {
+            let xv = vld1q_f32(xp.add(4 * v));
+            for r in 0..R {
+                acc[r][v] = vfmaq_laneq_f32::<L>(acc[r][v], xv, w[r]);
             }
         }
     }
@@ -127,34 +131,84 @@ pub fn conv1d(
     assert!(l_out == 0 || (l_out - 1) + (k - 1) * dilation < l_in);
     assert!(ci * l_in <= u32::MAX as usize);
     // Where reduction step `c * k + t` reads, relative to the input window's first sample.
-    let offs: Vec<u32> =
-        (0..ci).flat_map(|c| (0..k).map(move |t| (c * l_in + t * dilation) as u32)).collect();
-    let offs = offs.as_slice();
+    // Keep it on the stack for typical SEANet shapes (`ci * k <= 4096`) to avoid a heap alloc
+    // per call.
+    let n_offs = ci * k;
+    let mut stack_offs = [0u32; 4096];
+    let mut heap_offs;
+    let offs: &mut [u32] = if n_offs <= stack_offs.len() {
+        &mut stack_offs[..n_offs]
+    } else {
+        heap_offs = vec![0u32; n_offs];
+        &mut heap_offs[..]
+    };
+    let mut idx = 0;
+    for c in 0..ci {
+        let base = (c * l_in) as u32;
+        for t in 0..k {
+            offs[idx] = base + (t * dilation) as u32;
+            idx += 1;
+        }
+    }
+    let offs: &[u32] = offs;
     let (d, s, wt) = (dst.as_mut_ptr() as usize, src.as_ptr() as usize, w.as_ptr() as usize);
     // Output channels `[c_lo, c_hi)` over time steps `[l_lo, l_hi)` of every batch element,
     // `l_lo` a multiple of 16.
     let run = move |(c_lo, c_hi): (usize, usize), (l_lo, l_hi): (usize, usize)| {
         let (dst, src, w) = (d as *mut f32, s as *const f32, wt as *const f32);
+        let run_block = |x: *const f32,
+                         y: *mut f32,
+                         c0_lo: usize,
+                         c0_hi: usize,
+                         l0_lo: usize,
+                         l0_hi: usize| unsafe {
+            for l0 in (l0_lo..l0_hi).step_by(16) {
+                let width = (l0_hi - l0).min(16);
+                let xt = x.add(l0);
+                let mut c0 = c0_lo;
+                while c0 < c0_hi {
+                    let rem = c0_hi - c0;
+                    let wr = (w.add(c0 * ci * k), ci * k);
+                    let or = (y.add(c0 * l_out + l0), l_out);
+                    // Avoid leaving a 1- or 2-row tail (`rem == 7` -> 4+3, `rem == 8` -> 4+4),
+                    // so power-of-two channel counts (8, 16, 32, 64, 128, 512) never drop below
+                    // 4-wide tiles.
+                    if rem >= 6 && rem != 7 && rem != 8 {
+                        rows::<6>(xt, offs, wr, or, width);
+                        c0 += 6;
+                    } else if rem >= 4 {
+                        rows::<4>(xt, offs, wr, or, width);
+                        c0 += 4;
+                    } else {
+                        match rem {
+                            3 => rows::<3>(xt, offs, wr, or, width),
+                            2 => rows::<2>(xt, offs, wr, or, width),
+                            _ => rows::<1>(xt, offs, wr, or, width),
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+        // When the weights for `c_lo..c_hi` exceed half of L1d and there are multiple 16-sample
+        // time windows, block output channels into L1-resident strips so weights are streamed
+        // from L2 once instead of once per 16-sample window.
+        let c_len = c_hi - c_lo;
+        let ch_bytes = ci * k * 4;
+        let c_block = if c_len > 6 && c_len * ch_bytes > 32 * 1024 && l_hi - l_lo > 16 {
+            ((32 * 1024) / ch_bytes.max(1)).clamp(6, c_len) / 6 * 6
+        } else {
+            c_len
+        }
+        .max(1);
         // SAFETY: the shapes asserted above bound every access, and units write disjoint outputs.
         unsafe {
             for b in 0..batch {
                 let x = src.add(b * ci * l_in);
                 let y = dst.add(b * co * l_out);
-                // Time outermost so a 16-sample window of every input channel stays in L1 while
-                // the output channels sweep over it.
-                for l0 in (l_lo..l_hi).step_by(16) {
-                    let width = (l_hi - l0).min(16);
-                    let xt = x.add(l0);
-                    for c0 in (c_lo..c_hi).step_by(4) {
-                        let wr = (w.add(c0 * ci * k), ci * k);
-                        let or = (y.add(c0 * l_out + l0), l_out);
-                        match c_hi - c0 {
-                            1 => rows::<1>(xt, offs, wr, or, width),
-                            2 => rows::<2>(xt, offs, wr, or, width),
-                            3 => rows::<3>(xt, offs, wr, or, width),
-                            _ => rows::<4>(xt, offs, wr, or, width),
-                        }
-                    }
+                for c_blk_lo in (c_lo..c_hi).step_by(c_block) {
+                    let c_blk_hi = (c_blk_lo + c_block).min(c_hi);
+                    run_block(x, y, c_blk_lo, c_blk_hi, l_lo, l_hi);
                 }
             }
         }
@@ -348,6 +402,22 @@ mod tests {
         assert_eq!(takes(64, 8, 1922, 1920), !matrix_unit());
         assert_eq!(takes(64, 32, 1922, 1920), !matrix_unit());
         assert_eq!(takes(512, 512, 22, 16), !matrix_unit());
+    }
+
+    /// Regression test: L1 channel blocking when a worker slice has fewer than 6 output channels
+    /// (`c_hi - c_lo <= 6`) while `(c_hi - c_lo) * ci * k * 4 > 32 KiB` and `l_out > 16`.
+    #[test]
+    fn small_co_large_weights_l1_blocking_does_not_panic() {
+        let (ci, k, l_out) = (512, 7, 20);
+        let l_in = l_out + k - 1;
+        let x = data(ci * l_in, 11);
+        for co in [1, 2, 3, 4, 5, 6, 7, 8, 12] {
+            let w = data(co * ci * k, 12 + co as u32);
+            let mut got = vec![0f32; co * l_out];
+            conv1d(&mut got, &x, &w, 1, ci, co, l_in, l_out, k, 1);
+            let want = reference(&x, &w, (1, ci, co, l_in), k, 1, 0, 1, 1);
+            assert_close(&got, &want, &format!("small_co={co}"));
+        }
     }
 
     /// Times every convolution of a streaming decoder frame, direct against im2col and a gemm,

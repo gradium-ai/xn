@@ -77,8 +77,13 @@ pub fn with_neon() -> bool {
     cfg!(target_feature = "neon")
 }
 
+/// Whether the quantized kernels use the Arm dot product extension: the build was given it, or
+/// the CPU running the program has it and `XN_DOTPROD` is not `0`.
 pub fn with_dotprod() -> bool {
-    cfg!(target_feature = "dotprod")
+    #[cfg(target_feature = "neon")]
+    return quantized::neon::dotprod();
+    #[cfg(not(target_feature = "neon"))]
+    false
 }
 
 pub fn with_simd128() -> bool {
