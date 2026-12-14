@@ -23,6 +23,14 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
     fn name(&self) -> String;
     fn synchronize(&self) -> Result<()>;
 
+    /// Whether this backend executes commands asynchronously on a separate device queue.
+    fn is_async(&self) -> bool {
+        false
+    }
+
+    /// Submit any recorded, uncommitted commands to the device queue without waiting for completion.
+    fn flush_async(&self) {}
+
     fn storage_len<T: crate::WithDType>(storage: &Self::Storage<T>) -> usize;
 
     fn storage_is_empty<T: crate::WithDType>(storage: &Self::Storage<T>) -> bool {

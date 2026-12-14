@@ -24,6 +24,14 @@ impl crate::Backend for Device {
         self.flush("synchronize")
     }
 
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn flush_async(&self) {
+        self.submit_async();
+    }
+
     fn storage_len<T: WithDType>(storage: &Self::Storage<T>) -> usize {
         storage.len
     }
