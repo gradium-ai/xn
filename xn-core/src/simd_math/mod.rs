@@ -128,6 +128,158 @@ fn erf(x: Lanes) -> Lanes {
     one.sub(p.mul(e)).or_sign(x)
 }
 
+/// `exp(x)` for four independent vectors, interleaved so the polynomial's FMA dependency chain
+/// hides its own latency on both in-order and out-of-order cores. Computes the exact same bits as
+/// [`exp`] on every lane.
+#[inline(always)]
+fn exp4(xs: [Lanes; 4]) -> [Lanes; 4] {
+    let (lo, hi) = (splat(EXP_LO), splat(EXP_HI));
+    let (log2e, m_ln2_hi, m_ln2_lo) = (splat(LOG2E), splat(-LN2_HI), splat(-LN2_LO));
+    let (p0, p1, p2) = (splat(P0), splat(P1), splat(P2));
+    let (p3, p4, p5, one) = (splat(P3), splat(P4), splat(P5), splat(1.0));
+    let x = [xs[0].clamp(lo, hi), xs[1].clamp(lo, hi), xs[2].clamp(lo, hi), xs[3].clamp(lo, hi)];
+    let n = [
+        x[0].mul(log2e).round(),
+        x[1].mul(log2e).round(),
+        x[2].mul(log2e).round(),
+        x[3].mul(log2e).round(),
+    ];
+    let r = [
+        Lanes::madd(n[0], m_ln2_hi, x[0]),
+        Lanes::madd(n[1], m_ln2_hi, x[1]),
+        Lanes::madd(n[2], m_ln2_hi, x[2]),
+        Lanes::madd(n[3], m_ln2_hi, x[3]),
+    ];
+    let r = [
+        Lanes::madd(n[0], m_ln2_lo, r[0]),
+        Lanes::madd(n[1], m_ln2_lo, r[1]),
+        Lanes::madd(n[2], m_ln2_lo, r[2]),
+        Lanes::madd(n[3], m_ln2_lo, r[3]),
+    ];
+    let mut p = [
+        Lanes::madd(p0, r[0], p1),
+        Lanes::madd(p0, r[1], p1),
+        Lanes::madd(p0, r[2], p1),
+        Lanes::madd(p0, r[3], p1),
+    ];
+    for c in [p2, p3, p4, p5] {
+        p = [
+            Lanes::madd(p[0], r[0], c),
+            Lanes::madd(p[1], r[1], c),
+            Lanes::madd(p[2], r[2], c),
+            Lanes::madd(p[3], r[3], c),
+        ];
+    }
+    let r2 = [r[0].mul(r[0]), r[1].mul(r[1]), r[2].mul(r[2]), r[3].mul(r[3])];
+    let p = [
+        Lanes::madd(p[0], r2[0], r[0]).add(one),
+        Lanes::madd(p[1], r2[1], r[1]).add(one),
+        Lanes::madd(p[2], r2[2], r[2]).add(one),
+        Lanes::madd(p[3], r2[3], r[3]).add(one),
+    ];
+    [
+        p[0].mul(n[0].exp2_int()),
+        p[1].mul(n[1].exp2_int()),
+        p[2].mul(n[2].exp2_int()),
+        p[3].mul(n[3].exp2_int()),
+    ]
+}
+
+/// `erf(x)` for four independent vectors, interleaved. Computes the exact same bits as [`erf`].
+#[inline(always)]
+fn erf4(xs: [Lanes; 4]) -> [Lanes; 4] {
+    let one = splat(1.0);
+    let ep = splat(ERF_P);
+    let (a1, a2, a3, a4, a5) =
+        (splat(ERF_A1), splat(ERF_A2), splat(ERF_A3), splat(ERF_A4), splat(ERF_A5));
+    let ax = [xs[0].abs(), xs[1].abs(), xs[2].abs(), xs[3].abs()];
+    let t = [
+        one.div(Lanes::madd(ax[0], ep, one)),
+        one.div(Lanes::madd(ax[1], ep, one)),
+        one.div(Lanes::madd(ax[2], ep, one)),
+        one.div(Lanes::madd(ax[3], ep, one)),
+    ];
+    let mut p = [
+        Lanes::madd(a5, t[0], a4),
+        Lanes::madd(a5, t[1], a4),
+        Lanes::madd(a5, t[2], a4),
+        Lanes::madd(a5, t[3], a4),
+    ];
+    for c in [a3, a2, a1] {
+        p = [
+            Lanes::madd(p[0], t[0], c),
+            Lanes::madd(p[1], t[1], c),
+            Lanes::madd(p[2], t[2], c),
+            Lanes::madd(p[3], t[3], c),
+        ];
+    }
+    let p = [p[0].mul(t[0]), p[1].mul(t[1]), p[2].mul(t[2]), p[3].mul(t[3])];
+    let e = exp4([
+        ax[0].mul(ax[0]).neg(),
+        ax[1].mul(ax[1]).neg(),
+        ax[2].mul(ax[2]).neg(),
+        ax[3].mul(ax[3]).neg(),
+    ]);
+    [
+        one.sub(p[0].mul(e[0])).or_sign(xs[0]),
+        one.sub(p[1].mul(e[1])).or_sign(xs[1]),
+        one.sub(p[2].mul(e[2])).or_sign(xs[2]),
+        one.sub(p[3].mul(e[3])).or_sign(xs[3]),
+    ]
+}
+
+/// `dst[i] = f(src[i])`, sixteen lanes (four vectors) at a time with `f4`, then four lanes at a
+/// time with `f`, then a padded tail through `f`. Every element produces the exact same bits.
+///
+/// # Safety
+/// As [`map_raw`].
+#[inline(always)]
+unsafe fn map4_raw(
+    dst: *mut f32,
+    src: *const f32,
+    len: usize,
+    f4: impl Fn([Lanes; 4]) -> [Lanes; 4],
+    f: impl Fn(Lanes) -> Lanes,
+) {
+    let mut i = 0;
+    while i + 16 <= len {
+        unsafe {
+            let xs = [
+                Lanes::load(src.add(i)),
+                Lanes::load(src.add(i + 4)),
+                Lanes::load(src.add(i + 8)),
+                Lanes::load(src.add(i + 12)),
+            ];
+            let ys = f4(xs);
+            ys[0].store(dst.add(i));
+            ys[1].store(dst.add(i + 4));
+            ys[2].store(dst.add(i + 8));
+            ys[3].store(dst.add(i + 12));
+        }
+        i += 16;
+    }
+    unsafe { map_raw(dst.add(i), src.add(i), len - i, f) };
+}
+
+#[inline(always)]
+fn map4(
+    dst: &mut [f32],
+    src: Option<&[f32]>,
+    f4: impl Fn([Lanes; 4]) -> [Lanes; 4],
+    f: impl Fn(Lanes) -> Lanes,
+) {
+    let (len, d) = (dst.len(), dst.as_mut_ptr());
+    let s = match src {
+        Some(src) => {
+            assert_eq!(src.len(), len);
+            src.as_ptr()
+        }
+        None => d,
+    };
+    // SAFETY: both address `len` floats and are either identical or disjoint.
+    unsafe { map4_raw(d, s, len, f4, f) }
+}
+
 /// `dst[i] = f(src[i])`, four lanes at a time. A tail shorter than four lanes goes through the
 /// same lanes via a padded buffer, so no element is computed differently.
 ///
@@ -150,22 +302,6 @@ unsafe fn map_raw(dst: *mut f32, src: *const f32, len: usize, f: impl Fn(Lanes) 
             std::ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(full), n);
         }
     }
-}
-
-/// Applies `f` to `dst` in place, or from `src` when given, which must have `dst`'s length.
-#[inline(always)]
-fn map(dst: &mut [f32], src: Option<&[f32]>, f: impl Fn(Lanes) -> Lanes) {
-    let (len, d) = (dst.len(), dst.as_mut_ptr());
-    let s = match src {
-        Some(src) => {
-            assert_eq!(src.len(), len);
-            src.as_ptr()
-        }
-        None => d,
-    };
-    // SAFETY: both address `len` floats; a `&mut` and a `&` cannot overlap, so they are either
-    // the same slice or disjoint.
-    unsafe { map_raw(d, s, len, f) }
 }
 
 /// Lanes whose `exp` argument lies outside `[EXP_LO, EXP_HI]`, where [`exp`] saturates. NaN
@@ -254,11 +390,98 @@ fn sigmoid() -> impl Fn(Lanes) -> Lanes {
 /// whether it did. This is the one list of supported ops.
 fn run(dst: &mut [f32], src: Option<&[f32]>, op: UnaryOp) -> bool {
     match op {
-        UnaryOp::Elu { alpha } => map(dst, src, elu(alpha)),
-        UnaryOp::GeluErf => map(dst, src, gelu_erf()),
-        UnaryOp::Exp => map(dst, src, exp_exact()),
-        UnaryOp::Silu => map(dst, src, silu()),
-        UnaryOp::Sigmoid => map(dst, src, sigmoid()),
+        UnaryOp::Elu { alpha } => {
+            let (zero, one, a) = (splat(0.0), splat(1.0), splat(alpha));
+            map4(
+                dst,
+                src,
+                |xs| {
+                    let e = exp4(xs);
+                    [
+                        Lanes::select(xs[0].gt(zero), xs[0], a.mul(e[0].sub(one))),
+                        Lanes::select(xs[1].gt(zero), xs[1], a.mul(e[1].sub(one))),
+                        Lanes::select(xs[2].gt(zero), xs[2], a.mul(e[2].sub(one))),
+                        Lanes::select(xs[3].gt(zero), xs[3], a.mul(e[3].sub(one))),
+                    ]
+                },
+                elu(alpha),
+            );
+        }
+        UnaryOp::GeluErf => {
+            let (half, one) = (splat(0.5), splat(1.0));
+            let inv_sqrt2 = splat(core::f32::consts::FRAC_1_SQRT_2);
+            map4(
+                dst,
+                src,
+                |xs| {
+                    let e = erf4([
+                        xs[0].mul(inv_sqrt2),
+                        xs[1].mul(inv_sqrt2),
+                        xs[2].mul(inv_sqrt2),
+                        xs[3].mul(inv_sqrt2),
+                    ]);
+                    [
+                        xs[0].mul(half).mul(one.add(e[0])),
+                        xs[1].mul(half).mul(one.add(e[1])),
+                        xs[2].mul(half).mul(one.add(e[2])),
+                        xs[3].mul(half).mul(one.add(e[3])),
+                    ]
+                },
+                gelu_erf(),
+            );
+        }
+        UnaryOp::Exp => map4(
+            dst,
+            src,
+            |xs| {
+                let ys = exp4(xs);
+                [
+                    exact(xs[0], ys[0], past_clamp(xs[0]), f32::exp),
+                    exact(xs[1], ys[1], past_clamp(xs[1]), f32::exp),
+                    exact(xs[2], ys[2], past_clamp(xs[2]), f32::exp),
+                    exact(xs[3], ys[3], past_clamp(xs[3]), f32::exp),
+                ]
+            },
+            exp_exact(),
+        ),
+        UnaryOp::Silu => {
+            let one = splat(1.0);
+            let scalar = |x: f32| x / (1.0 + (0.0 - x).exp());
+            map4(
+                dst,
+                src,
+                |xs| {
+                    let neg = [xs[0].neg(), xs[1].neg(), xs[2].neg(), xs[3].neg()];
+                    let e = exp4(neg);
+                    [
+                        exact(xs[0], xs[0].div(one.add(e[0])), past_clamp(neg[0]), scalar),
+                        exact(xs[1], xs[1].div(one.add(e[1])), past_clamp(neg[1]), scalar),
+                        exact(xs[2], xs[2].div(one.add(e[2])), past_clamp(neg[2]), scalar),
+                        exact(xs[3], xs[3].div(one.add(e[3])), past_clamp(neg[3]), scalar),
+                    ]
+                },
+                silu(),
+            );
+        }
+        UnaryOp::Sigmoid => {
+            let one = splat(1.0);
+            let scalar = |x: f32| 1.0 / (1.0 + (0.0 - x).exp());
+            map4(
+                dst,
+                src,
+                |xs| {
+                    let neg = [xs[0].neg(), xs[1].neg(), xs[2].neg(), xs[3].neg()];
+                    let e = exp4(neg);
+                    [
+                        exact(xs[0], one.div(one.add(e[0])), past_clamp(neg[0]), scalar),
+                        exact(xs[1], one.div(one.add(e[1])), past_clamp(neg[1]), scalar),
+                        exact(xs[2], one.div(one.add(e[2])), past_clamp(neg[2]), scalar),
+                        exact(xs[3], one.div(one.add(e[3])), past_clamp(neg[3]), scalar),
+                    ]
+                },
+                sigmoid(),
+            );
+        }
         _ => return false,
     }
     true
@@ -292,6 +515,16 @@ fn exp_nonpositive(a: Lanes) -> Lanes {
     exact(a, Lanes::select(zero, splat(0.0), y), Lanes::and_not(low, zero), f32::exp)
 }
 
+/// In-place softmax over `buf`: `buf[i] = exp(buf[i] - max) / sum`.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn softmax_row_inplace(buf: &mut [f32]) -> bool {
+    let len = buf.len();
+    let p = buf.as_mut_ptr();
+    // SAFETY: `p` addresses `len` floats; `softmax_row_raw` reads each element before writing it.
+    unsafe { softmax_row_raw(p, p, len) };
+    true
+}
+
 /// One softmax row, `dst = exp(src - max) / sum`, with `dst` and `src` of the same length.
 /// Always does the work.
 ///
@@ -300,46 +533,103 @@ fn exp_nonpositive(a: Lanes) -> Lanes {
 /// exactly zero.
 pub fn softmax_row(dst: &mut [f32], src: &[f32]) -> bool {
     assert_eq!(dst.len(), src.len());
-    let (chunks, tail) = src.as_chunks::<4>();
-    let mut m = splat(f32::NEG_INFINITY);
-    for c in chunks {
-        // SAFETY: a chunk is four floats.
-        m = m.max(unsafe { Lanes::load(c.as_ptr()) });
-    }
-    let max = tail.iter().fold(m.reduce_max(), |m, &v| m.max(v));
+    // SAFETY: `dst` and `src` address `dst.len()` floats and are disjoint.
+    unsafe { softmax_row_raw(dst.as_mut_ptr(), src.as_ptr(), dst.len()) };
+    true
+}
 
-    let shift = splat(max);
-    let exp_shifted = |x: Lanes| exp_nonpositive(x.sub(shift));
-    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<4>();
-    let mut acc = splat(0.0);
-    for (d, s) in dst_chunks.iter_mut().zip(chunks) {
-        // SAFETY: each chunk is four floats.
-        let e = exp_shifted(unsafe { Lanes::load(s.as_ptr()) });
-        unsafe { e.store(d.as_mut_ptr()) };
-        acc = acc.add(e);
-    }
-    let mut sum = acc.reduce_sum();
-    if !tail.is_empty() {
-        // Padded with `max`, an argument of zero, so the unused lanes stay off the scalar path.
-        let mut buf = [max; 4];
-        buf[..tail.len()].copy_from_slice(tail);
-        // SAFETY: the buffer is four floats.
-        unsafe { exp_shifted(Lanes::load(buf.as_ptr())).store(buf.as_mut_ptr()) };
-        for (d, &e) in dst_tail.iter_mut().zip(&buf) {
-            *d = e;
-            sum += e;
+/// # Safety
+/// `dst` and `src` address `len` floats and are either identical or disjoint.
+#[inline(always)]
+unsafe fn softmax_row_raw(dst: *mut f32, src: *const f32, len: usize) {
+    unsafe {
+        let mut m0 = splat(f32::NEG_INFINITY);
+        let mut m1 = splat(f32::NEG_INFINITY);
+        let mut i = 0;
+        while i + 8 <= len {
+            m0 = m0.max(Lanes::load(src.add(i)));
+            m1 = m1.max(Lanes::load(src.add(i + 4)));
+            i += 8;
+        }
+        let mut m = m0.max(m1);
+        while i + 4 <= len {
+            m = m.max(Lanes::load(src.add(i)));
+            i += 4;
+        }
+        let mut max = m.reduce_max();
+        while i < len {
+            max = max.max(*src.add(i));
+            i += 1;
+        }
+
+        let shift = splat(max);
+        let exp_shifted = |x: Lanes| exp_nonpositive(x.sub(shift));
+        let mut acc = splat(0.0);
+        let mut j = 0;
+        while j + 16 <= len {
+            let a = [
+                Lanes::load(src.add(j)).sub(shift),
+                Lanes::load(src.add(j + 4)).sub(shift),
+                Lanes::load(src.add(j + 8)).sub(shift),
+                Lanes::load(src.add(j + 12)).sub(shift),
+            ];
+            let lo = splat(EXP_LO);
+            let any_low = Lanes::or_mask(
+                Lanes::or_mask(a[0].lt(lo), a[1].lt(lo)),
+                Lanes::or_mask(a[2].lt(lo), a[3].lt(lo)),
+            );
+            let ys = exp4(a);
+            let es = if !Lanes::any(any_low) {
+                ys
+            } else {
+                let z = splat(EXP_ZERO);
+                let fix1 = |ai: Lanes, yi: Lanes| {
+                    let l = ai.lt(lo);
+                    if !Lanes::any(l) {
+                        return yi;
+                    }
+                    let zm = ai.lt(z);
+                    exact(ai, Lanes::select(zm, splat(0.0), yi), Lanes::and_not(l, zm), f32::exp)
+                };
+                [fix1(a[0], ys[0]), fix1(a[1], ys[1]), fix1(a[2], ys[2]), fix1(a[3], ys[3])]
+            };
+            es[0].store(dst.add(j));
+            es[1].store(dst.add(j + 4));
+            es[2].store(dst.add(j + 8));
+            es[3].store(dst.add(j + 12));
+            acc = acc.add(es[0].add(es[1]).add(es[2].add(es[3])));
+            j += 16;
+        }
+        while j + 4 <= len {
+            let e = exp_shifted(Lanes::load(src.add(j)));
+            e.store(dst.add(j));
+            acc = acc.add(e);
+            j += 4;
+        }
+        let mut sum = acc.reduce_sum();
+        if j < len {
+            let n = len - j;
+            let mut buf = [max; 4];
+            std::ptr::copy_nonoverlapping(src.add(j), buf.as_mut_ptr(), n);
+            exp_shifted(Lanes::load(buf.as_ptr())).store(buf.as_mut_ptr());
+            for (k, &e) in buf.iter().enumerate().take(n) {
+                *dst.add(j + k) = e;
+                sum += e;
+            }
+        }
+
+        let inv = 1.0 / sum;
+        let inv_v = splat(inv);
+        let mut k = 0;
+        while k + 4 <= len {
+            Lanes::load(dst.add(k)).mul(inv_v).store(dst.add(k));
+            k += 4;
+        }
+        while k < len {
+            *dst.add(k) *= inv;
+            k += 1;
         }
     }
-
-    let s = splat(sum);
-    for d in dst_chunks {
-        // SAFETY: a chunk is four floats.
-        unsafe { Lanes::load(d.as_ptr()).div(s).store(d.as_mut_ptr()) };
-    }
-    for d in dst_tail {
-        *d /= sum;
-    }
-    true
 }
 
 #[cfg(test)]
