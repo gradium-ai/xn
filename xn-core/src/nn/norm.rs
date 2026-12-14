@@ -70,6 +70,24 @@ impl<T: WithDTypeF, B: Backend> LayerNorm<T, B> {
         Ok(ln)
     }
 
+    /// Fused `self.forward(x) * (1 + scale) + shift`, reading `shift = ada[..., 0..C]` and
+    /// `scale = ada[..., C..2*C]` without splitting `ada`. Falls back to unfused ops if the
+    /// backend does not implement `layer_norm_modulate` or if non-standard norm options are set.
+    pub fn forward_modulate(&self, x: &Tensor<T, B>, ada: &Tensor<T, B>) -> Result<Tensor<T, B>> {
+        if self.remove_mean
+            && !self.unbiased
+            && let Some(out) = x.layer_norm_modulate(&self.weight, &self.bias, ada, self.eps)?
+        {
+            return Ok(out);
+        }
+        let channels = x.dim(crate::D::Minus1)?;
+        let shift = ada.narrow(crate::D::Minus1, 0..channels)?.contiguous()?;
+        let scale = ada.narrow(crate::D::Minus1, channels..2 * channels)?.contiguous()?;
+        let ln = self.forward(x)?;
+        let one_plus_scale = scale.add_scalar(T::from_f32(1.0))?;
+        ln.broadcast_mul(&one_plus_scale)?.broadcast_add(&shift)
+    }
+
     pub fn device(&self) -> &B {
         self.weight.device()
     }

@@ -705,6 +705,28 @@ impl crate::Backend for Device {
         )
     }
 
+    fn add_bias_1d_inplace<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        bias: &Self::Storage<T>,
+        batch: usize,
+        channels: usize,
+        length: usize,
+    ) -> Result<bool> {
+        let numel = batch * channels * length;
+        if numel == 0 {
+            return Ok(true);
+        }
+        let dt = dtype_suffix::<T>(&dst.device, "add_bias_1d")?;
+        let push = Pc::new().usize(numel).usize(channels).usize(length);
+        dst.device.dispatch(
+            &format!("add_bias_1d_{dt}"),
+            &[dst.buf(), bias.buf()],
+            &push,
+            div_ceil(numel, WORKGROUP_SIZE),
+        )?;
+        Ok(true)
+    }
+
     const FUSED_SDPA_DECODE: bool = true;
     const SDPA_MAX_HEAD_DIM: usize = 256;
 
@@ -854,6 +876,123 @@ impl crate::Backend for Device {
             &push,
             div_ceil(total, WORKGROUP_SIZE),
         )
+    }
+
+    fn layer_norm_modulate<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        src: &Self::Storage<T>,
+        weight: &Self::Storage<T>,
+        bias: &Self::Storage<T>,
+        ada: &Self::Storage<T>,
+        rows: usize,
+        cols: usize,
+        ada_stride: usize,
+        eps: f32,
+    ) -> Result<bool> {
+        if rows == 0 || cols == 0 {
+            return Ok(true);
+        }
+        let dt = dtype_suffix::<T>(&dst.device, "layernorm_modulate")?;
+        let push = Pc::new().usize(rows).usize(cols).usize(ada_stride).f32(eps);
+        dst.device.dispatch(
+            &format!("layernorm_modulate_{dt}"),
+            &[src.buf(), weight.buf(), bias.buf(), ada.buf(), dst.buf()],
+            &push,
+            rows as u32,
+        )?;
+        Ok(true)
+    }
+
+    fn gated_residual<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        x: &Self::Storage<T>,
+        h: &Self::Storage<T>,
+        ada: &Self::Storage<T>,
+        rows: usize,
+        cols: usize,
+        ada_stride: usize,
+        gate_offset: usize,
+    ) -> Result<bool> {
+        let total = rows * cols;
+        if total == 0 {
+            return Ok(true);
+        }
+        let dt = dtype_suffix::<T>(&dst.device, "gated_residual")?;
+        let push = Pc::new().usize(total).usize(cols).usize(ada_stride).usize(gate_offset);
+        dst.device.dispatch(
+            &format!("gated_residual_{dt}"),
+            &[x.buf(), h.buf(), ada.buf(), dst.buf()],
+            &push,
+            div_ceil(total, WORKGROUP_SIZE),
+        )?;
+        Ok(true)
+    }
+
+    fn qkv_rope_cache<T: WithDTypeF>(
+        q_out: &mut Self::Storage<T>,
+        k_cache: &mut Self::Storage<T>,
+        v_cache: &mut Self::Storage<T>,
+        qkv: &Self::Storage<T>,
+        cos: &Self::Storage<T>,
+        sin: &Self::Storage<T>,
+        b: usize,
+        t: usize,
+        h: usize,
+        d: usize,
+        cache_cap: usize,
+        offset: usize,
+        bhtd: bool,
+    ) -> Result<bool> {
+        let total_pairs = b * t * h * (d / 2);
+        if total_pairs == 0 {
+            return Ok(true);
+        }
+        let dt = dtype_suffix::<T>(&q_out.device, "qkv_rope_cache")?;
+        let push = Pc::new()
+            .usize(total_pairs)
+            .usize(t)
+            .usize(h)
+            .usize(d)
+            .usize(cache_cap)
+            .usize(offset)
+            .u32(u32::from(bhtd));
+        q_out.device.dispatch(
+            &format!("qkv_rope_cache_{dt}"),
+            &[qkv.buf(), cos.buf(), sin.buf(), q_out.buf(), k_cache.buf(), v_cache.buf()],
+            &push,
+            div_ceil(total_pairs, WORKGROUP_SIZE),
+        )?;
+        Ok(true)
+    }
+
+    fn conv_transpose1d_overlap_add<T: WithDTypeF>(
+        out: &mut Self::Storage<T>,
+        new_partial: &mut Self::Storage<T>,
+        y: &Self::Storage<T>,
+        prev_partial: &Self::Storage<T>,
+        bias: Option<&Self::Storage<T>>,
+        batch: usize,
+        channels: usize,
+        out_len: usize,
+        pt: usize,
+    ) -> Result<bool> {
+        let total = batch * channels * out_len;
+        if total == 0 {
+            return Ok(true);
+        }
+        let dt = dtype_suffix::<T>(&out.device, "convtr_overlap_add")?;
+        let (bias_buf, has_bias) = match bias {
+            Some(b) => (b.buf(), 1u32),
+            None => (y.buf(), 0u32),
+        };
+        let push = Pc::new().usize(total).usize(channels).usize(out_len).usize(pt).u32(has_bias);
+        out.device.dispatch(
+            &format!("convtr_overlap_add_{dt}"),
+            &[y.buf(), prev_partial.buf(), bias_buf, out.buf(), new_partial.buf()],
+            &push,
+            div_ceil(total, WORKGROUP_SIZE),
+        )?;
+        Ok(true)
     }
 }
 

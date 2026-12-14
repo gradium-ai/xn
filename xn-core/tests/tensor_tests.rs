@@ -2757,6 +2757,107 @@ fn test_sdpa_decode_and_gemm_bias_impl<B: Backend>(dev: &B) -> Result<()> {
         }
     }
 
+    // 3. layer_norm_modulate & gated_residual.
+    {
+        let (rows, cols) = (2, 64);
+        let x = Tensor::from_vec(det(rows * cols, 7), (rows, cols), dev)?;
+        let h = Tensor::from_vec(det(rows * cols, 8), (rows, cols), dev)?;
+        let w = Tensor::from_vec(det(cols, 9), (cols,), dev)?;
+        let b = Tensor::from_vec(det(cols, 10), (cols,), dev)?;
+        let ada = Tensor::from_vec(det(rows * 3 * cols, 11), (rows, 3 * cols), dev)?;
+
+        let ln = xn::nn::LayerNorm::new(w, b, 1e-6)?;
+        let got_mod = ln.forward_modulate(&x, &ada)?.to_vec()?;
+        let shift = ada.narrow(1, 0..cols)?.contiguous()?;
+        let scale = ada.narrow(1, cols..2 * cols)?.contiguous()?;
+        let want_mod = ln
+            .forward(&x)?
+            .broadcast_mul(&scale.add_scalar(1.0)?)?
+            .broadcast_add(&shift)?
+            .to_vec()?;
+        for (g, w) in got_mod.iter().zip(&want_mod) {
+            assert!((g - w).abs() < 1e-4, "layer_norm_modulate: {g} vs {w}");
+        }
+
+        if let Some(got_res) = x.gated_residual(&h, &ada, 2 * cols)? {
+            let gate = ada.narrow(1, 2 * cols..3 * cols)?.contiguous()?;
+            let want_res = x.add(&h.mul(&gate)?)?.to_vec()?;
+            for (g, w) in got_res.to_vec()?.iter().zip(&want_res) {
+                assert!((g - w).abs() < 1e-5, "gated_residual: {g} vs {w}");
+            }
+        }
+    }
+
+    // 4. qkv_rope_cache (both bthd and bhtd layouts).
+    for &bhtd in &[false, true] {
+        let (b, t, h, d, cap, off) = (2, 3, 4, 16, 10, 4);
+        let qkv = Tensor::from_vec(det(b * t * 3 * h * d, 12), (b, t, 3 * h * d), dev)?;
+        let cos = Tensor::from_vec(det(t * (d / 2), 13), (t, d / 2), dev)?;
+        let sin = Tensor::from_vec(det(t * (d / 2), 14), (t, d / 2), dev)?;
+        let cache_shape = if bhtd { (b, h, cap, d) } else { (b, cap, h, d) };
+        let k_cache = Tensor::<f32, B>::zeros(cache_shape, dev)?;
+        let v_cache = Tensor::<f32, B>::zeros(cache_shape, dev)?;
+        if let Some(q_got) = qkv.qkv_rope_cache(&k_cache, &v_cache, &cos, &sin, h, d, off, bhtd)? {
+            let hd = h * d;
+            let q_ref = qkv
+                .narrow(2, 0..hd)?
+                .contiguous()?
+                .reshape((b, t, h, d))?
+                .transpose(1, 2)?
+                .contiguous()?
+                .rope_i(&cos, &sin, 0)?;
+            let k_ref = qkv
+                .narrow(2, hd..2 * hd)?
+                .contiguous()?
+                .reshape((b, t, h, d))?
+                .transpose(1, 2)?
+                .contiguous()?
+                .rope_i(&cos, &sin, 0)?;
+            let v_ref = qkv.narrow(2, 2 * hd..3 * hd)?.contiguous()?.reshape((b, t, h, d))?;
+            let q_want = if bhtd { q_ref } else { q_ref.transpose(1, 2)?.contiguous()? };
+            let k_want = if bhtd { k_ref } else { k_ref.transpose(1, 2)?.contiguous()? };
+            let v_want = if bhtd { v_ref.transpose(1, 2)?.contiguous()? } else { v_ref };
+            let k_got = if bhtd {
+                k_cache.narrow(2, off..off + t)?.contiguous()?
+            } else {
+                k_cache.narrow(1, off..off + t)?.contiguous()?
+            };
+            let v_got = if bhtd {
+                v_cache.narrow(2, off..off + t)?.contiguous()?
+            } else {
+                v_cache.narrow(1, off..off + t)?.contiguous()?
+            };
+            for (g, w) in q_got.to_vec()?.iter().zip(&q_want.to_vec()?) {
+                assert!((g - w).abs() < 1e-5, "qkv_rope_cache q bhtd={bhtd}: {g} vs {w}");
+            }
+            for (g, w) in k_got.to_vec()?.iter().zip(&k_want.to_vec()?) {
+                assert!((g - w).abs() < 1e-5, "qkv_rope_cache k bhtd={bhtd}: {g} vs {w}");
+            }
+            for (g, w) in v_got.to_vec()?.iter().zip(&v_want.to_vec()?) {
+                assert!((g - w).abs() < 1e-5, "qkv_rope_cache v bhtd={bhtd}: {g} vs {w}");
+            }
+        }
+    }
+
+    // 5. conv_transpose1d_overlap_add (with & without bias).
+    {
+        let (b, c, out_len, pt) = (2, 8, 16, 4);
+        let y = Tensor::from_vec(det(b * c * (out_len + pt), 15), (b, c, out_len + pt), dev)?;
+        let prev = Tensor::from_vec(det(b * c * pt, 16), (b, c, pt), dev)?;
+        let bias = Tensor::from_vec(det(c, 17), (c,), dev)?;
+        if let Some((out, new_p)) = y.conv_transpose1d_overlap_add(&prev, Some(&bias))? {
+            let want_p = y.narrow(2, out_len..out_len + pt)?.contiguous()?.to_vec()?;
+            assert_eq!(new_p.to_vec()?, want_p);
+            let want_out = y.narrow(2, 0..out_len)?.contiguous()?;
+            let head = want_out.narrow(2, 0..pt)?.contiguous()?.add(&prev)?;
+            want_out.slice_set(&head, 2, 0)?;
+            let want_out = want_out.broadcast_add(&bias.reshape((1, c, 1))?)?.to_vec()?;
+            for (g, w) in out.to_vec()?.iter().zip(&want_out) {
+                assert!((g - w).abs() < 1e-5, "convtr_overlap_add: {g} vs {w}");
+            }
+        }
+    }
+
     Ok(())
 }
 test_all_backends!(test_sdpa_decode_and_gemm_bias, test_sdpa_decode_and_gemm_bias_impl);
