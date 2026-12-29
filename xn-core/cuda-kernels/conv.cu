@@ -428,3 +428,21 @@ ALL_CONV_OPS(__half, f16)
 #endif
 
 ALL_CONV_OPS(float, f32)
+
+// Finalize the streaming output and keep the unmodified tail for the next call.
+extern "C" __global__ void convtr_overlap_add_f32(
+    const float *y, const float *prev, const float *bias, float *out, float *next,
+    unsigned count, unsigned channels, unsigned len, unsigned pt, unsigned has_bias) {
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    unsigned row = idx / len;
+    unsigned i = idx % len;
+    unsigned start = row * (len + pt);
+    float value = y[start + i];
+    if (i < pt) {
+        value += prev[row * pt + i];
+        next[row * pt + i] = y[start + len + i];
+    }
+    if (has_bias) value += bias[row % channels];
+    out[idx] = value;
+}

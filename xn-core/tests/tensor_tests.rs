@@ -2840,21 +2840,25 @@ fn test_sdpa_decode_and_gemm_bias_impl<B: Backend>(dev: &B) -> Result<()> {
     }
 
     // 5. conv_transpose1d_overlap_add (with & without bias).
-    {
-        let (b, c, out_len, pt) = (2, 8, 16, 4);
+    for (out_len, pt) in [(16, 4), (5, 5), (17, 1)] {
+        let (b, c) = (2, 8);
         let y = Tensor::from_vec(det(b * c * (out_len + pt), 15), (b, c, out_len + pt), dev)?;
         let prev = Tensor::from_vec(det(b * c * pt, 16), (b, c, pt), dev)?;
         let bias = Tensor::from_vec(det(c, 17), (c,), dev)?;
-        if let Some((out, new_p)) = y.conv_transpose1d_overlap_add(&prev, Some(&bias))? {
+        for bias in [None, Some(&bias)] {
+            let Some((out, new_p)) = y.conv_transpose1d_overlap_add(&prev, bias)? else {
+                continue;
+            };
             let want_p = y.narrow(2, out_len..out_len + pt)?.contiguous()?.to_vec()?;
             assert_eq!(new_p.to_vec()?, want_p);
             let want_out = y.narrow(2, 0..out_len)?.contiguous()?;
             let head = want_out.narrow(2, 0..pt)?.contiguous()?.add(&prev)?;
             want_out.slice_set(&head, 2, 0)?;
-            let want_out = want_out.broadcast_add(&bias.reshape((1, c, 1))?)?.to_vec()?;
-            for (g, w) in out.to_vec()?.iter().zip(&want_out) {
-                assert!((g - w).abs() < 1e-5, "convtr_overlap_add: {g} vs {w}");
-            }
+            let want_out = match bias {
+                Some(bias) => want_out.broadcast_add(&bias.reshape((1, c, 1))?)?,
+                None => want_out,
+            };
+            assert_eq!(out.to_vec()?, want_out.to_vec()?);
         }
     }
 
