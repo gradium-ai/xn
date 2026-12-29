@@ -784,6 +784,55 @@ impl crate::Backend for Device {
     /// The kernel's query buffer in shared memory.
     const SDPA_MAX_HEAD_DIM: usize = 256;
 
+    fn qkv_rope_cache<T: WithDTypeF>(
+        q: &mut Storage<T>,
+        k: &mut Storage<T>,
+        v: &mut Storage<T>,
+        qkv: &Storage<T>,
+        cos: &Storage<T>,
+        sin: &Storage<T>,
+        b: usize,
+        t: usize,
+        h: usize,
+        d: usize,
+        cap: usize,
+        offset: usize,
+        bhtd: bool,
+    ) -> Result<bool> {
+        // The kernel uses 32-bit indices for both the projection and caches.
+        if offset > cap
+            || t > cap - offset
+            || qkv.len() > u32::MAX as usize
+            || k.len() > u32::MAX as usize
+        {
+            return Ok(false);
+        }
+        let pairs = (b * t * h * d / 2) as u32;
+        if pairs == 0 {
+            return Ok(true);
+        }
+        let kernel = match T::DTYPE {
+            DType::F32 => "qkv_rope_cache_f32",
+            DType::BF16 if q.device.compute_cap()?.0 >= 8 => "qkv_rope_cache_bf16",
+            _ => return Ok(false),
+        };
+        let func = q.device.get_func(kernel, PTXModule::Rope)?;
+        let mut args = q.device.stream.launch_builder(&func);
+        args.arg(&qkv.data);
+        args.arg(&cos.data);
+        args.arg(&sin.data);
+        args.arg(&mut q.data);
+        args.arg(&mut k.data);
+        args.arg(&mut v.data);
+        let params =
+            [pairs, t as u32, h as u32, d as u32, cap as u32, offset as u32, u32::from(bhtd)];
+        for param in &params {
+            args.arg(param);
+        }
+        unsafe { args.launch(LaunchConfig::for_num_elems(pairs)) }?;
+        Ok(true)
+    }
+
     fn sdpa_decode<T: WithDTypeF>(
         dst: &mut Self::Storage<T>,
         q: (&Self::Storage<T>, usize),

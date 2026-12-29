@@ -2253,3 +2253,39 @@ fn test_q8_0_weights_match_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn packed_bf16_qkv_matches_rope_and_preserves_cache_edges() -> Result<()> {
+    use half::bf16;
+    let dev = get_device();
+    if dev.compute_cap()?.0 < 8 {
+        return Ok(());
+    }
+    let (b, t, h, d, cap, off) = (2, 3, 3, 16, 7, 2);
+    let data = |n: usize| (0..n).map(|i| bf16::from_f32((i as f32 * 0.41).sin())).collect();
+    let hd = h * d;
+    let qkv = Tensor::from_vec(data(b * t * 3 * hd), (b, t, 3 * hd), &dev)?;
+    let cos = Tensor::from_vec(data(t * d / 2), (t, d / 2), &dev)?;
+    let sin = cos.add_scalar(bf16::from_f32(0.25))?;
+    for bhtd in [true, false] {
+        let shape = if bhtd { (b, h, cap, d) } else { (b, cap, h, d) };
+        let k = Tensor::<bf16, _>::zeros(shape, &dev)?;
+        let v = Tensor::<bf16, _>::zeros(shape, &dev)?;
+        let q = qkv.qkv_rope_cache(&k, &v, &cos, &sin, h, d, off, bhtd)?.unwrap();
+        for (i, got) in [q, k, v].iter().enumerate() {
+            let part = qkv.narrow(2, i * hd..(i + 1) * hd)?.contiguous()?.reshape((b, t, h, d))?;
+            let part = part.transpose(1, 2)?.contiguous()?;
+            let part = if i == 2 { part } else { part.rope_i(&cos, &sin, 0)? };
+            let part = if bhtd { part } else { part.transpose(1, 2)?.contiguous()? };
+            let want = if i == 0 {
+                part
+            } else {
+                let cache = Tensor::zeros(shape, &dev)?;
+                cache.slice_set(&part, if bhtd { 2 } else { 1 }, off)?;
+                cache
+            };
+            assert_eq!(got.to_vec()?, want.to_vec()?);
+        }
+    }
+    Ok(())
+}

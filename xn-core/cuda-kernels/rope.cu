@@ -128,3 +128,51 @@ ROPE_OP(__half, rope_f16, rope_i_f16, rope_thd_f16)
 
 ROPE_OP(float, rope_f32, rope_i_f32, rope_thd_f32)
 ROPE_OP(double, rope_f64, rope_i_f64, rope_thd_f64)
+
+// Split packed QKV once. Rotate adjacent pairs as in ropei, writing K and V
+// directly to their final positions in either cache layout.
+template <typename T>
+__device__ void qkv_rope_cache(
+    const T *qkv, const T *cos, const T *sin,
+    T *q, T *k, T *v, unsigned pairs, unsigned t, unsigned h,
+    unsigned d, unsigned cap, unsigned offset, unsigned bhtd) {
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= pairs) return;
+    unsigned p = idx % (d / 2);
+    unsigned row = idx / (d / 2);
+    unsigned head = row % h;
+    unsigned token = row / h;
+    unsigned ti = token % t, bi = token / t;
+    unsigned hd = h * d;
+    unsigned src = token * (3 * hd) + head * d + 2 * p;
+    unsigned dst = bhtd ? ((bi * h + head) * t + ti) * d + 2 * p : 2 * idx;
+    unsigned kv = (bhtd ? (bi * h + head) * cap + offset + ti
+                        : (bi * cap + offset + ti) * h + head) * d + 2 * p;
+    unsigned cs = ti * (d / 2) + p;
+    T c = cos[cs], s = sin[cs];
+    T qa = qkv[src], qb = qkv[src + 1];
+    T ka = qkv[src + hd], kb = qkv[src + hd + 1];
+    q[dst] = qa * c - qb * s;
+    q[dst + 1] = qa * s + qb * c;
+    k[kv] = ka * c - kb * s;
+    k[kv + 1] = ka * s + kb * c;
+    v[kv] = qkv[src + 2 * hd];
+    v[kv + 1] = qkv[src + 2 * hd + 1];
+}
+
+extern "C" __global__ void qkv_rope_cache_f32(
+    const float *qkv, const float *cos, const float *sin,
+    float *q, float *k, float *v, unsigned pairs, unsigned t, unsigned h,
+    unsigned d, unsigned cap, unsigned offset, unsigned bhtd) {
+    qkv_rope_cache(qkv, cos, sin, q, k, v, pairs, t, h, d, cap, offset, bhtd);
+}
+
+#if __CUDA_ARCH__ >= 800
+
+extern "C" __global__ void qkv_rope_cache_bf16(
+    const __nv_bfloat16 *qkv, const __nv_bfloat16 *cos, const __nv_bfloat16 *sin,
+    __nv_bfloat16 *q, __nv_bfloat16 *k, __nv_bfloat16 *v, unsigned pairs, unsigned t, unsigned h,
+    unsigned d, unsigned cap, unsigned offset, unsigned bhtd) {
+    qkv_rope_cache(qkv, cos, sin, q, k, v, pairs, t, h, d, cap, offset, bhtd);
+}
+#endif
