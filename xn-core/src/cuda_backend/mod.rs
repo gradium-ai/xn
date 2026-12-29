@@ -1998,7 +1998,7 @@ impl crate::Backend for Device {
         out_len: usize,
         pt: usize,
     ) -> Result<bool> {
-        if T::DTYPE != DType::F32 || y.len() > u32::MAX as usize {
+        if T::DTYPE != DType::F32 || pt > out_len || y.len() > u32::MAX as usize {
             return Ok(false);
         }
         let count = batch * channels * out_len;
