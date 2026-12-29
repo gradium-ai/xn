@@ -804,6 +804,7 @@ impl crate::Backend for Device {
             || t > cap - offset
             || qkv.len() > u32::MAX as usize
             || k.len() > u32::MAX as usize
+            || v.len() != k.len()
         {
             return Ok(false);
         }
@@ -813,10 +814,22 @@ impl crate::Backend for Device {
         }
         let kernel = match T::DTYPE {
             DType::F32 => "qkv_rope_cache_f32",
-            DType::BF16 if q.device.compute_cap()?.0 >= 8 => "qkv_rope_cache_bf16",
+            DType::BF16 => "qkv_rope_cache_bf16",
             _ => return Ok(false),
         };
-        let func = q.device.get_func(kernel, PTXModule::Rope)?;
+        // The PTX build target determines BF16 availability, even on a newer GPU.
+        // Only a missing optional symbol should trigger the unfused path.
+        let module = q.device.get_or_load_module(PTXModule::Rope)?;
+        let func = match module.load_function(kernel) {
+            Ok(func) => func,
+            Err(e)
+                if T::DTYPE == DType::BF16
+                    && e.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_NOT_FOUND =>
+            {
+                return Ok(false);
+            }
+            Err(e) => return Err(crate::Error::from(e).context(kernel)),
+        };
         let mut args = q.device.stream.launch_builder(&func);
         args.arg(&qkv.data);
         args.arg(&cos.data);

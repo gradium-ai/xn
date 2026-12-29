@@ -2255,17 +2255,22 @@ fn test_q8_0_weights_match_cpu() -> Result<()> {
 }
 
 #[test]
-fn packed_bf16_qkv_matches_rope_and_preserves_cache_edges() -> Result<()> {
+fn test_packed_bf16_qkv_matches_rope_and_preserves_cache_edges() -> Result<()> {
     use half::bf16;
     let dev = get_device();
-    if dev.compute_cap()?.0 < 8 {
-        return Ok(());
-    }
     let (b, t, h, d, cap, off) = (2, 3, 3, 16, 7, 2);
     let data = |n: usize| (0..n).map(|i| bf16::from_f32((i as f32 * 0.41).sin())).collect();
     let hd = h * d;
     let qkv = Tensor::from_vec(data(b * t * 3 * hd), (b, t, 3 * hd), &dev)?;
     let cos = Tensor::from_vec(data(t * d / 2), (t, d / 2), &dev)?;
+    // Older PTX lacks both BF16 RoPE kernels. Check the fallback without
+    // requiring any BF16 arithmetic on that device.
+    if env!("CUDA_COMPUTE_CAP").parse::<u32>().unwrap() < 80 {
+        let k = Tensor::from_vec(data(b * h * cap * d), (b, h, cap, d), &dev)?;
+        let v = Tensor::from_vec(data(b * h * cap * d), (b, h, cap, d), &dev)?;
+        assert!(qkv.qkv_rope_cache(&k, &v, &cos, &cos, h, d, off, true)?.is_none());
+        return Ok(());
+    }
     let sin = cos.add_scalar(bf16::from_f32(0.25))?;
     for bhtd in [true, false] {
         let shape = if bhtd { (b, h, cap, d) } else { (b, cap, h, d) };
