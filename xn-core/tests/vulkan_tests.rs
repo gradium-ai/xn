@@ -749,3 +749,21 @@ fn conv_transpose1d_cmp() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn layer_norm_modulate_respects_padded_rows() -> Result<()> {
+    let dev = dev();
+    let (rows, cols) = (9, 37);
+    let stride = 3 * cols;
+    let data = |n: usize| (0..n).map(|i| (i as f32 * 0.17).sin()).collect();
+    let x = Tensor::from_vec(data(rows * cols), (rows, cols), &dev)?;
+    let weight = Tensor::from_vec(data(cols), (cols,), &dev)?;
+    let bias = weight.add_scalar(0.25)?;
+    let ada = Tensor::from_vec(data(rows * stride), (rows, stride), &dev)?;
+    let got = x.layer_norm_modulate(&weight, &bias, &ada, 1e-5)?.expect("f32 modulation");
+    let shift = ada.narrow(1, 0..cols)?.contiguous()?;
+    let scale = ada.narrow(1, cols..2 * cols)?.contiguous()?.add_scalar(1.0)?;
+    let want = x.layer_norm(&weight, &bias, 1e-5)?.mul(&scale)?.add(&shift)?;
+    assert_eq!(got.to_vec()?, want.to_vec()?);
+    Ok(())
+}
