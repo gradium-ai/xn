@@ -128,9 +128,12 @@ fn gemm_<T: WithDType>(
             // Static participant-to-stripe mapping (`dispatch`) rather than dynamic `par_units`
             // so each worker always handles the same slice of a declared parameter and hits its
             // own thread-local `packed_cache` entry instead of caching all stripes on every thread.
-            crate::threadpool::dispatch(|s, n_part| {
+            // Pool contention can leave one participant to do all the work. Keep the
+            // stripe boundaries fixed even then. A different GEMM shape can select
+            // a different reduction order and change the result.
+            let stripe = |s: usize| {
                 let len = if by_rows { m } else { n };
-                let per = len.div_ceil(n_part);
+                let per = len.div_ceil(stripes);
                 let i0 = (s * per).min(len);
                 let i1 = (i0 + per).min(len);
                 if i0 == i1 {
@@ -166,6 +169,11 @@ fn gemm_<T: WithDType>(
                         gemm::Parallelism::None,
                     )
                 })
+            };
+            crate::threadpool::dispatch(|ith, participants| {
+                for s in (ith..stripes).step_by(participants) {
+                    stripe(s);
+                }
             });
             continue;
         }

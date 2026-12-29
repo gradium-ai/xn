@@ -155,3 +155,27 @@ fn concurrent_publishers_each_get_a_complete_result() {
     }
     assert_eq!(bad.load(Ordering::Relaxed), 0, "a concurrent dispatch produced a partial result");
 }
+
+#[test]
+fn gemm_keeps_its_reduction_order_when_the_pool_is_busy() -> xn::Result<()> {
+    let _x = exclusive();
+    if !pool_enabled() || size() < 2 {
+        return Ok(());
+    }
+    // A 4x128 output is above the horizontal kernel cutoff, but its stripes fit.
+    // A nested dispatch runs on one participant, just like a contended dispatch.
+    let input = |rows: usize| {
+        let values = (0..rows * 128).map(|i| (i as f32 * 0.97).sin()).collect();
+        xn::Tensor::from_vec(values, (rows, 128), &xn::CPU)
+    };
+    let x = input(4)?;
+    let w = input(128)?;
+    let run = || x.matmul_t(&w)?.to_vec();
+    let expected = run()?;
+    dispatch(|ith, _| {
+        if ith == 0 {
+            assert_eq!(run().unwrap(), expected);
+        }
+    });
+    Ok(())
+}
