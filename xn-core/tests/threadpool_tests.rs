@@ -155,3 +155,39 @@ fn concurrent_publishers_each_get_a_complete_result() {
     }
     assert_eq!(bad.load(Ordering::Relaxed), 0, "a concurrent dispatch produced a partial result");
 }
+
+#[test]
+#[cfg_attr(
+    any(feature = "accelerate", all(target_arch = "wasm32", target_feature = "simd128")),
+    ignore = "dense matmul bypasses the striped GEMM"
+)]
+fn gemm_keeps_its_reduction_order_when_the_pool_is_busy() -> xn::Result<()> {
+    let _x = exclusive();
+    if !pool_enabled() || size() < 2 {
+        return Ok(());
+    }
+    #[cfg(xn_kai)]
+    if xn::quantized::kai::active() {
+        return Ok(());
+    }
+    // Both outputs exceed the horizontal kernel cutoff of 256, but each stripe
+    // fits. Scale with the pool so even large machines use multiple stripes.
+    // The tall case also bypasses the NEON fast path for up to 64 rows.
+    // A nested dispatch runs on one participant, just like a contended dispatch.
+    let input = |rows: usize| {
+        let values = (0..rows * 128).map(|i| (i as f32 * 0.97).sin()).collect();
+        xn::Tensor::from_vec(values, (rows, 128), &xn::CPU)
+    };
+    for (m, n) in [(4, 128.max(4 * size())), (80.max(16 * size()), 4)] {
+        let x = input(m)?;
+        let w = input(n)?;
+        let run = || x.matmul_t(&w)?.to_vec();
+        let expected = run()?;
+        dispatch(|ith, _| {
+            if ith == 0 {
+                assert_eq!(run().unwrap(), expected, "{m}x{n}");
+            }
+        });
+    }
+    Ok(())
+}
