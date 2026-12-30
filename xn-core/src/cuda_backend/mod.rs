@@ -1987,6 +1987,40 @@ impl crate::Backend for Device {
         Ok(())
     }
 
+    fn conv_transpose1d_overlap_add<T: WithDTypeF>(
+        out: &mut Self::Storage<T>,
+        next: &mut Self::Storage<T>,
+        y: &Self::Storage<T>,
+        prev: &Self::Storage<T>,
+        bias: Option<&Self::Storage<T>>,
+        batch: usize,
+        channels: usize,
+        out_len: usize,
+        pt: usize,
+    ) -> Result<bool> {
+        if T::DTYPE != DType::F32 || pt > out_len || y.len() > u32::MAX as usize {
+            return Ok(false);
+        }
+        let count = batch * channels * out_len;
+        if count == 0 {
+            return Ok(true);
+        }
+        let func = out.device.get_func("convtr_overlap_add_f32", PTXModule::Conv)?;
+        let mut args = out.device.stream.launch_builder(&func);
+        args.arg(&y.data);
+        args.arg(&prev.data);
+        args.arg(&bias.unwrap_or(y).data);
+        args.arg(&mut out.data);
+        args.arg(&mut next.data);
+        let params =
+            [count as u32, channels as u32, out_len as u32, pt as u32, u32::from(bias.is_some())];
+        for param in &params {
+            args.arg(param);
+        }
+        unsafe { args.launch(LaunchConfig::for_num_elems(count as u32)) }?;
+        Ok(true)
+    }
+
     fn conv1d<T: WithDTypeF>(
         dst: &mut Self::Storage<T>,
         src: &Self::Storage<T>,
