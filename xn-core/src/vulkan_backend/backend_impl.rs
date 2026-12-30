@@ -739,6 +739,46 @@ impl crate::Backend for Device {
         }
     }
 
+    fn layer_norm_modulate<T: WithDTypeF>(
+        dst: &mut Storage<T>,
+        src: &Storage<T>,
+        weight: &Storage<T>,
+        bias: &Storage<T>,
+        ada: &Storage<T>,
+        rows: usize,
+        cols: usize,
+        ada_stride: usize,
+        eps: f32,
+    ) -> Result<bool> {
+        let count = rows * cols;
+        // Normalization dispatches one group per row, modulation one per 256 values.
+        if T::DTYPE != DType::F32
+            || count == 0
+            || rows > 65535
+            || count > 65535 * WORKGROUP_SIZE as usize
+            || ada_stride < 2 * cols
+            || rows > u32::MAX as usize / ada_stride
+            || ada.len() < rows * ada_stride
+            || src.len() < count
+            || dst.len() < count
+            || weight.len() < cols
+            || bias.len() < cols
+        {
+            return Ok(false);
+        }
+        // Keep the existing reduction and apply modulation in place without
+        // materializing the shift, scale, or intermediate arithmetic results.
+        Self::layer_norm(dst, src, weight, bias, cols, rows, eps, true)?;
+        let push = Pc::new().usize(count).usize(cols).usize(ada_stride);
+        dst.device.dispatch(
+            "modulate_f32",
+            &[dst.buffer, ada.buffer],
+            &push,
+            div_ceil(count, WORKGROUP_SIZE),
+        )?;
+        Ok(true)
+    }
+
     fn broadcast_binary<T: WithDType>(
         dst: &mut Self::Storage<T>,
         lhs: &Self::Storage<T>,
