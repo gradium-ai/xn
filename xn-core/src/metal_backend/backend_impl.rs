@@ -941,7 +941,7 @@ impl crate::Backend for Device {
         if m != 1 {
             return Ok(false);
         }
-        gemv_around::run(dst, x, weight, around, m, n, k)
+        gemv_around::run(dst, x, gemv_around::Weight::Dense(weight), around, m, n, k)
     }
 
     fn qkv_rope_cache<T: WithDTypeF>(
@@ -977,6 +977,33 @@ impl crate::Backend for Device {
             &[qkv.buf(), cos.buf(), sin.buf(), q_out.buf(), k_cache.buf(), v_cache.buf()],
             &push,
             div_ceil(total_pairs, WORKGROUP_SIZE),
+        )?;
+        Ok(true)
+    }
+
+    fn qkv_sdpa_decode<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        k_cache: &mut Self::Storage<T>,
+        v_cache: &mut Self::Storage<T>,
+        qkv: &Self::Storage<T>,
+        cos: &Self::Storage<T>,
+        sin: &Self::Storage<T>,
+        b: usize,
+        h: usize,
+        d: usize,
+        cache_cap: usize,
+        past: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        if !matches!(d, 32 | 64 | 128) {
+            return Ok(false);
+        }
+        let dt = dtype_suffix::<T>(&dst.device, "qkv_sdpa_decode")?;
+        dst.device.dispatch(
+            &format!("qkv_sdpa_decode_d{d}_{dt}"),
+            &[qkv.buf(), cos.buf(), sin.buf(), k_cache.buf(), v_cache.buf(), dst.buf()],
+            &Pc::new().usize(h).usize(cache_cap).usize(past).f32(scale),
+            (b * h) as u32,
         )?;
         Ok(true)
     }

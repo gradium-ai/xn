@@ -501,6 +501,27 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         Ok(false)
     }
 
+    /// Optional [`Backend::qkv_rope_cache`] for one position (`t == 1`, `bhtd == false`) fused
+    /// with [`Backend::sdpa_decode`] over the `past` positions before it and itself. `dst` is
+    /// `[b, h * d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_sdpa_decode<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _k_cache: &mut Self::Storage<T>,
+        _v_cache: &mut Self::Storage<T>,
+        _qkv: &Self::Storage<T>,
+        _cos: &Self::Storage<T>,
+        _sin: &Self::Storage<T>,
+        _b: usize,
+        _h: usize,
+        _d: usize,
+        _cache_cap: usize,
+        _past: usize,
+        _scale: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Optional fused streaming ConvTranspose1d finalize (`pt <= out_len`):
     /// `out[row, i] = y[row, i] + (i < pt ? prev_partial[row, i] : 0) + (bias ? bias[ch] : 0)`
     /// `new_partial[row, i] = y[row, out_len + i]` for `i < pt`.
