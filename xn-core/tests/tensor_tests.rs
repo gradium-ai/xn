@@ -2914,5 +2914,12 @@ fn forward_around_composes_its_parts() -> Result<()> {
     let want = residual.add(&gate.broadcast_mul(&ys)?)?;
     let got = around_linear(&around)?.to_vec()?;
     assert!(got.iter().zip(&want.to_vec()?).all(|(a, b)| (a - b).abs() < 1e-6));
+
+    // One gate for every row, of a lower rank than the output.
+    let ada = Tensor::from_vec(t(8, k + n), k + n, &CPU)?;
+    let around = Around { residual: Some(&residual), gate: Some((&ada, k)), ..Default::default() };
+    let gate = ada.narrow(0, k..k + n)?.contiguous()?;
+    let want = residual.add(&gate.broadcast_mul(&linear.forward(&x)?)?)?;
+    assert_eq!(around_linear(&around)?.to_vec()?, want.to_vec()?);
     Ok(())
 }
