@@ -133,6 +133,18 @@ impl<T: WithDType, B: Backend> Tensor<T, B> {
         Ok(data_cow.into_owned())
     }
 
+    /// Start copying the tensor to the host, to be collected with [`PendingRead::wait`]. Where the
+    /// backend can queue the copy, waiting for it does not wait for work queued later. The tensor
+    /// must not be written in place in the meantime.
+    pub fn start_read(&self) -> Result<PendingRead<T, B>> {
+        let len = self.elem_count();
+        let read = B::start_read(&*self.storage()?, len)?;
+        Ok(PendingRead(match read {
+            Some(read) => PendingReadInner::Queued(read),
+            None => PendingReadInner::Tensor(self.clone()),
+        }))
+    }
+
     pub fn to_scalar(&self) -> Result<T> {
         let len = self.elem_count();
         if self.rank() != 0 || len != 1 {
@@ -606,5 +618,22 @@ impl<T: WithDType, B: Backend> Tensor<T, B> {
 
     pub fn apply<M: crate::Module>(&self, m: &M) -> Result<Self> {
         m.forward(self)
+    }
+}
+
+/// A copy to the host on its way, see [`Tensor::start_read`].
+pub struct PendingRead<T: WithDType, B: Backend>(PendingReadInner<T, B>);
+
+enum PendingReadInner<T: WithDType, B: Backend> {
+    Queued(crate::backend::Read<T>),
+    Tensor(Tensor<T, B>),
+}
+
+impl<T: WithDType, B: Backend> PendingRead<T, B> {
+    pub fn wait(self) -> Result<Vec<T>> {
+        match self.0 {
+            PendingReadInner::Queued(read) => read(),
+            PendingReadInner::Tensor(tensor) => tensor.to_vec(),
+        }
     }
 }

@@ -21,6 +21,28 @@ fn test_from_vec_and_to_vec() -> Result<()> {
 }
 
 #[test]
+fn test_queued_transfers() -> Result<()> {
+    // Many more small uploads than there are page-locked slots, with work queued behind each and
+    // nothing read back until the end: a slot reused before its copy ran would mix up values.
+    let device = get_device();
+    let busy: Tensor<f32, Device> = Tensor::full(1e-3, vec![1024, 1024], &device)?;
+    let mut reads = Vec::new();
+    for i in 0..200 {
+        let _ = busy.matmul(&busy)?;
+        // From one value to past the size that is staged.
+        let len = 1 + i * 11;
+        let x: Tensor<f32, Device> = Tensor::from_vec(vec![i as f32; len], vec![len], &device)?;
+        // One dropped without being waited for gives its slot to the next one.
+        drop(x.start_read()?);
+        reads.push((len, x.add(&x)?.start_read()?));
+    }
+    for (i, (len, read)) in reads.into_iter().enumerate() {
+        assert_eq!(read.wait()?, vec![2.0 * i as f32; len], "transfer {i}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_zeros() -> Result<()> {
     let device = get_device();
     let zeros: Tensor<f32, Device> = Tensor::zeros(vec![3, 4], &device)?;
