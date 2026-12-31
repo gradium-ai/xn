@@ -53,8 +53,8 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
         if let Some(out) = residual.gated_residual(&ys, ada, offset)? {
             return Ok(out);
         }
-        let dim = ada.rank() - 1;
-        let gate = ada.narrow(dim, offset..offset + ys.dim(dim)?)?.contiguous()?;
+        let width = ys.dim(crate::D::Minus1)?;
+        let gate = ada.narrow(crate::D::Minus1, offset..offset + width)?.contiguous()?;
         residual.add(&gate.broadcast_mul(&ys)?)
     }
 
