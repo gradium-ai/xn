@@ -166,6 +166,8 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
 }
 
 const WORKGROUP_SIZE: u32 = 256;
+// `qkv_sdpa_decode` sizes its threadgroup memory for this many threads.
+const _: () = assert!(WORKGROUP_SIZE == 256);
 
 fn mtlerr<E: std::fmt::Debug>(context: &str) -> impl Fn(E) -> crate::Error + '_ {
     move |e| crate::Error::msg(format!("metal: {context}: {e:?}"))

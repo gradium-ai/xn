@@ -977,5 +977,6 @@ fn check_qkv_sdpa_decode<T: xn::WithDTypeF>(tol: f32) -> Result<()> {
 #[test]
 fn qkv_sdpa_decode() -> Result<()> {
     check_qkv_sdpa_decode::<f32>(1e-5)?;
-    check_qkv_sdpa_decode::<half::bf16>(1.5e-2)
+    check_qkv_sdpa_decode::<half::bf16>(1.5e-2)?;
+    check_qkv_sdpa_decode::<half::f16>(5e-3)
 }
