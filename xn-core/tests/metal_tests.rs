@@ -979,3 +979,62 @@ fn qkv_sdpa_decode() -> Result<()> {
     check_qkv_sdpa_decode::<f32>(1e-5)?;
     check_qkv_sdpa_decode::<half::bf16>(1.5e-2)
 }
+
+#[test]
+fn q8_0_weights_match_cpu() -> Result<()> {
+    use xn::inplace_ops::UnaryOp;
+    use xn::metal_backend::q8::Q8;
+    use xn::nn::{Around, LayerNorm, Linear};
+    use xn::{BackendQ, ModuleT};
+    let dev = dev();
+    let (n, k) = (96, 512);
+    let t = |seed: usize, len: usize| -> Vec<f32> {
+        (0..len).map(|i| ((i * 7919 + seed * 104729) % 2003) as f32 / 1001.0 - 1.0).collect()
+    };
+    let w = t(1, n * k);
+    let bias = t(2, n);
+    let layer = Q8::<f32>::from_linear(
+        Linear::new(Tensor::from_vec(w.clone(), (n, k), &dev)?).with_bias(Tensor::from_vec(
+            bias.clone(),
+            n,
+            &dev,
+        )?),
+    )?;
+    let dense = layer.dequantize()?.to_vec()?;
+    assert!(dense.iter().zip(&w).all(|(a, b)| (a - b).abs() < 5e-3));
+    // Rows multiplied by the quants, then more than that, through a dense weight: both match the
+    // CPU on the dequantized weight.
+    let cpu = Linear::new(Tensor::from_vec(dense, (n, k), &CPU)?)
+        .with_bias(Tensor::from_vec(bias, n, &CPU)?);
+    for m in [1, 3, 16, 40] {
+        let x = t(3, m * k);
+        let want = cpu.forward(&Tensor::from_vec(x.clone(), (1, m, k), &CPU)?)?;
+        let got = layer.forward(&Tensor::from_vec(x, (1, m, k), &dev)?)?;
+        assert_eq!(got.dims(), want.dims());
+        assert_close(&want.to_vec()?, &got.to_vec()?, 1e-4);
+        // With the operations around it.
+        fn around<L: ModuleT<T = f32>>(
+            layer: &L,
+            (m, n, k): (usize, usize, usize),
+            t: impl Fn(usize, usize) -> Vec<f32>,
+            dev: &L::B,
+        ) -> Result<Vec<f32>> {
+            let norm = LayerNorm::new(
+                Tensor::from_vec(t(4, k), k, dev)?,
+                Tensor::from_vec(t(5, k), k, dev)?,
+                1e-5,
+            )?;
+            let residual = Tensor::from_vec(t(6, m * n), (1, m, n), dev)?;
+            let around = Around {
+                norm: Some(&norm),
+                activation: Some(UnaryOp::GeluErf),
+                residual: Some(&residual),
+                ..Default::default()
+            };
+            layer.forward_around(&Tensor::from_vec(t(7, m * k), (1, m, k), dev)?, &around)?.to_vec()
+        }
+        let (want, got) = (around(&cpu, (m, n, k), t, &CPU)?, around(&layer, (m, n, k), t, &dev)?);
+        assert_close(&want, &got, 1e-4);
+    }
+    Ok(())
+}

@@ -28,6 +28,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 mod gemv_around;
+pub mod q8;
 
 /// Shared dtype prelude, prepended to the concatenated kernel sources.
 const DTYPE_SRC: &str = include_str!("../../metal-kernels/dtype.metal");
@@ -78,6 +79,7 @@ const KERNEL_SRCS: &[&str] = &[
     include_str!("../../metal-kernels/convtr_overlap_add.metal"),
     include_str!("../../metal-kernels/gemv_around.metal"),
     include_str!("../../metal-kernels/qkv_sdpa_decode.metal"),
+    include_str!("../../metal-kernels/dequant_q8.metal"),
 ];
 
 /// The dtype-generic kernels (integer arithmetic or pure data movement); only
@@ -144,6 +146,7 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
         "qkv_sdpa_decode_d32" | "qkv_sdpa_decode_d64" | "qkv_sdpa_decode_d128" => {
             (6, wg1d, Dt::Float)
         }
+        "dequant_q8" => (3, wg1d, Dt::Float),
         "convtr_overlap_add" => (5, wg1d, Dt::Float),
         "gemm_tiled" => (3, (16, 16, 1), Dt::Float),
         "gemv" => (3, wg1d, Dt::Float),
