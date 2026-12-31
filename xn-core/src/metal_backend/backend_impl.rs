@@ -981,6 +981,33 @@ impl crate::Backend for Device {
         Ok(true)
     }
 
+    fn qkv_sdpa_decode<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        k_cache: &mut Self::Storage<T>,
+        v_cache: &mut Self::Storage<T>,
+        qkv: &Self::Storage<T>,
+        cos: &Self::Storage<T>,
+        sin: &Self::Storage<T>,
+        b: usize,
+        h: usize,
+        d: usize,
+        cache_cap: usize,
+        past: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        if !matches!(d, 32 | 64 | 128) {
+            return Ok(false);
+        }
+        let dt = dtype_suffix::<T>(&dst.device, "qkv_sdpa_decode")?;
+        dst.device.dispatch(
+            &format!("qkv_sdpa_decode_d{d}_{dt}"),
+            &[qkv.buf(), cos.buf(), sin.buf(), k_cache.buf(), v_cache.buf(), dst.buf()],
+            &Pc::new().usize(h).usize(cache_cap).usize(past).f32(scale),
+            (b * h) as u32,
+        )?;
+        Ok(true)
+    }
+
     fn conv_transpose1d_overlap_add<T: WithDTypeF>(
         out: &mut Self::Storage<T>,
         new_partial: &mut Self::Storage<T>,

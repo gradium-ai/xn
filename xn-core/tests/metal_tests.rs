@@ -935,3 +935,47 @@ fn forward_around() -> Result<()> {
     check_forward_around::<half::bf16>(384, 256, 3e-2)?;
     check_forward_around::<half::f16>(384, 256, 5e-3)
 }
+
+/// Attention from the packed projection in one pass, against its two steps.
+fn check_qkv_sdpa_decode<T: xn::WithDTypeF>(tol: f32) -> Result<()> {
+    let dev = dev();
+    let t = |seed: usize, len: usize| -> Vec<T> {
+        let value = |i| ((i * 7919 + seed * 104729) % 2003) as f32 / 1001.0 - 1.0;
+        (0..len).map(|i| T::from_f32(value(i))).collect()
+    };
+    let (b, h, cap) = (2, 3, 48);
+    for d in [32, 64, 128] {
+        let hd = h * d;
+        let scale = 1.0 / (d as f32).sqrt();
+        let qkv = Tensor::from_vec(t(1, b * 3 * hd), (b, 1, 3 * hd), &dev)?;
+        let cos = Tensor::from_vec(t(2, d / 2), (1, d / 2), &dev)?;
+        let sin = Tensor::from_vec(t(3, d / 2), (1, d / 2), &dev)?;
+        for past in [0, 1, 7, 8, 40, cap - 1] {
+            let cache = |seed| Tensor::from_vec(t(seed, b * cap * hd), (b, cap, h, d), &dev);
+            let (k, v) = (cache(4)?, cache(5)?);
+            let q = qkv.qkv_rope_cache(&k, &v, &cos, &sin, h, d, past, false)?.unwrap();
+            let seen = 0..past + 1;
+            let (ks, vs) = (k.narrow(1, seen.clone())?, v.narrow(1, seen)?);
+            let want = q.sdpa_decode(&ks, &vs, None, scale)?;
+            let (k2, v2) = (cache(4)?, cache(5)?);
+            let got = qkv.qkv_sdpa_decode(&k2, &v2, &cos, &sin, h, d, past, scale)?.unwrap();
+            assert_eq!(got.dims(), want.dims());
+            for (got, want) in [(got, want), (k2, k), (v2, v)] {
+                let host = |t: Tensor<T, Mt>| -> Result<Vec<f32>> {
+                    Ok(t.to_vec()?.into_iter().map(|v| v.to_f32()).collect())
+                };
+                assert_close(&host(want)?, &host(got)?, tol);
+            }
+        }
+        // A full cache has no room for the position.
+        let full = Tensor::zeros((b, cap, h, d), &dev)?;
+        assert!(qkv.qkv_sdpa_decode(&full, &full, &cos, &sin, h, d, cap, scale)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn qkv_sdpa_decode() -> Result<()> {
+    check_qkv_sdpa_decode::<f32>(1e-5)?;
+    check_qkv_sdpa_decode::<half::bf16>(1.5e-2)
+}
