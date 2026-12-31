@@ -97,7 +97,7 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
             }
         }
         if last != k
-            || norm.is_some_and(|(w, ..)| w.elem_count() != k)
+            || norm.is_some_and(|(w, b, _)| w.elem_count() != k || b.elem_count() != k)
             || bias.is_some_and(|b| b.elem_count() != n)
             || self.residual.is_some_and(|r| row(r) != Some(n))
         {
