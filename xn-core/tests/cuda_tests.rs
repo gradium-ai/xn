@@ -32,10 +32,11 @@ fn test_queued_transfers() -> Result<()> {
         // From one value to past the size that is staged.
         let len = 1 + i * 11;
         let x: Tensor<f32, Device> = Tensor::from_vec(vec![i as f32; len], vec![len], &device)?;
+        // One dropped without being waited for gives its slot to the next one.
+        drop(x.start_read()?);
         reads.push((len, x.add(&x)?.start_read()?));
     }
-    // Some are dropped without being waited for, which gives their slot up.
-    for (i, (len, read)) in reads.into_iter().enumerate().filter(|(i, _)| i % 7 != 0) {
+    for (i, (len, read)) in reads.into_iter().enumerate() {
         assert_eq!(read.wait()?, vec![2.0 * i as f32; len], "transfer {i}");
     }
     Ok(())

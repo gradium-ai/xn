@@ -109,12 +109,35 @@ impl PinnedSlot {
         self.copied.synchronize()?;
         Ok(self.data.as_mut_slice()?)
     }
+
+    /// Mark the copy just queued on `stream` as the last one to use the slot. Should that fail,
+    /// the copy is waited for here, since nothing else would know of it.
+    fn mark_copied(&mut self, stream: &CudaStream) -> Result<()> {
+        if let Err(err) = self.copied.record(stream) {
+            let _ = stream.synchronize();
+            return Err(err.into());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for PinnedSlot {
     fn drop(&mut self) {
         // The memory is freed next, so a copy must not still be using it.
         let _ = self.copied.synchronize();
+    }
+}
+
+/// The slot of a queued read. Goes back to the pool when dropped, waited for or not: the next
+/// read into it is queued behind this one.
+struct ReadSlot {
+    slot: Option<PinnedSlot>,
+    dev: Device,
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.dev.pinned.lock().unwrap().reads.extend(self.slot.take());
     }
 }
 
@@ -302,18 +325,22 @@ impl Device {
         bytes: &[u8],
         dst: &mut CudaSlice<T>,
     ) -> Result<()> {
-        let mut pinned = self.pinned.lock().unwrap();
-        let mut slot = match pinned.uploads.len() {
-            PINNED_UPLOADS.. => pinned.uploads.pop_front().expect("checked"),
-            _ => PinnedSlot::new(&self.cuda)?,
+        let oldest = {
+            let mut pinned = self.pinned.lock().unwrap();
+            if pinned.uploads.len() < PINNED_UPLOADS { None } else { pinned.uploads.pop_front() }
         };
-        // Waits for the slot's previous upload, the oldest one queued.
+        let mut slot = match oldest {
+            Some(slot) => slot,
+            None => PinnedSlot::new(&self.cuda)?,
+        };
+        // Waits for the slot's previous upload, the oldest one queued, without the lock so that
+        // other threads go on.
         slot.wait()?[..bytes.len()].copy_from_slice(bytes);
         // SAFETY: `bytes` is a whole number of `T`s and `dst` holds as many.
         let mut dst = unsafe { dst.transmute_mut::<u8>(bytes.len()) }.expect("the size fits");
         self.stream.memcpy_htod(&Prefix(&mut slot.data, bytes.len()), &mut dst)?;
-        slot.copied.record(&self.stream)?;
-        pinned.uploads.push_back(slot);
+        slot.mark_copied(&self.stream)?;
+        self.pinned.lock().unwrap().uploads.push_back(slot);
         Ok(())
     }
 
@@ -1044,17 +1071,21 @@ impl crate::Backend for Device {
         if len == 0 || bytes > PINNED_BYTES {
             return Ok(None);
         }
-        let dev = src.device.clone();
+        let dev = &src.device;
+        // SAFETY: any bytes are valid `u8`s.
+        let Some(data) = (unsafe { src.data.transmute::<u8>(bytes) }) else {
+            crate::bail!("start_read: {len} values from a storage of {}", src.data.len())
+        };
         let slot = dev.pinned.lock().unwrap().reads.pop();
         let mut slot = match slot {
             Some(slot) => slot,
             None => PinnedSlot::new(&dev.cuda)?,
         };
-        // SAFETY: any bytes are valid `u8`s.
-        let data = unsafe { src.data.transmute::<u8>(bytes) }.expect("the size fits");
         dev.stream.memcpy_dtoh(&data, &mut Prefix(&mut slot.data, bytes))?;
-        slot.copied.record(&dev.stream)?;
+        slot.mark_copied(&dev.stream)?;
+        let mut read = ReadSlot { slot: Some(slot), dev: dev.clone() };
         Ok(Some(Box::new(move || {
+            let slot = read.slot.as_mut().expect("taken only on drop");
             let mut out = Vec::<T>::with_capacity(len);
             let data = &slot.wait()?[..bytes];
             // SAFETY: `data` holds the bytes of `len` values of `T`, which is plain data.
@@ -1062,7 +1093,6 @@ impl crate::Backend for Device {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
                 out.set_len(len);
             }
-            dev.pinned.lock().unwrap().reads.push(slot);
             Ok(out)
         })))
     }
