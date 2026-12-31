@@ -130,6 +130,16 @@ pub trait ModuleT {
     type B: Backend;
 
     fn forward(&self, xs: &Tensor<Self::T, Self::B>) -> Result<Tensor<Self::T, Self::B>>;
+
+    /// [`Self::forward`] with the operations around it, which a linear layer may run as one
+    /// kernel.
+    fn forward_around(
+        &self,
+        xs: &Tensor<Self::T, Self::B>,
+        around: &nn::Around<'_, Self::T, Self::B>,
+    ) -> Result<Tensor<Self::T, Self::B>> {
+        around.compose(xs, |xs| self.forward(xs))
+    }
 }
 
 impl<M: ModuleT> ModuleT for Option<&M> {
@@ -139,6 +149,17 @@ impl<M: ModuleT> ModuleT for Option<&M> {
         match self {
             None => Ok(xs.clone()),
             Some(m) => m.forward(xs),
+        }
+    }
+
+    fn forward_around(
+        &self,
+        xs: &Tensor<Self::T, Self::B>,
+        around: &nn::Around<'_, Self::T, Self::B>,
+    ) -> Result<Tensor<Self::T, Self::B>> {
+        match self {
+            None => around.compose(xs, |xs| Ok(xs.clone())),
+            Some(m) => m.forward_around(xs, around),
         }
     }
 }

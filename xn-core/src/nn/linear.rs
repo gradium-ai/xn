@@ -1,3 +1,4 @@
+use crate::nn::Around;
 use crate::nn::var_builder::Path;
 use crate::{Backend, Result, Tensor, WithDTypeF};
 
@@ -87,6 +88,22 @@ impl<T: WithDTypeF, B: Backend> Linear<T, B> {
         }
     }
 
+    /// [`Self::forward`] with the operations around it, as one kernel where the backend has one.
+    pub fn forward_around(
+        &self,
+        xs: &Tensor<T, B>,
+        around: &Around<'_, T, B>,
+    ) -> Result<Tensor<T, B>> {
+        let (n, k) = self.weight.dims2()?;
+        let fused = around.fuse(xs, self.bias.as_ref(), (n, k), |dst, x, around, m| {
+            B::gemv_around(dst, x, &*self.weight.storage()?, around, m, n, k)
+        })?;
+        match fused {
+            Some(ys) => Ok(ys),
+            None => around.compose(xs, |xs| self.forward(xs)),
+        }
+    }
+
     pub fn device(&self) -> &B {
         self.weight.device()
     }
@@ -97,5 +114,8 @@ impl<T: WithDTypeF, B: Backend> crate::ModuleT for Linear<T, B> {
     type B = B;
     fn forward(&self, xs: &Tensor<Self::T, Self::B>) -> Result<Tensor<Self::T, Self::B>> {
         self.forward(xs)
+    }
+    fn forward_around(&self, xs: &Tensor<T, B>, around: &Around<'_, T, B>) -> Result<Tensor<T, B>> {
+        self.forward_around(xs, around)
     }
 }
