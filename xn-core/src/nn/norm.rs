@@ -70,6 +70,12 @@ impl<T: WithDTypeF, B: Backend> LayerNorm<T, B> {
         Ok(ln)
     }
 
+    /// The weight, bias and epsilon, unless a non-standard norm option is set.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn standard(&self) -> Option<(&Tensor<T, B>, &Tensor<T, B>, f32)> {
+        (self.remove_mean && !self.unbiased).then_some((&self.weight, &self.bias, self.eps))
+    }
+
     /// Fused `self.forward(x) * (1 + scale) + shift`, reading `shift = ada[..., 0..C]` and
     /// `scale = ada[..., C..2*C]` without splitting `ada`. Falls back to unfused ops if the
     /// backend does not implement `layer_norm_modulate` or if non-standard norm options are set.

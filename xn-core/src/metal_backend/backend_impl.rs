@@ -928,6 +928,22 @@ impl crate::Backend for Device {
         Ok(true)
     }
 
+    fn gemv_around<T: WithDTypeF>(
+        dst: &mut Self::Storage<T>,
+        x: &Self::Storage<T>,
+        weight: &Self::Storage<T>,
+        around: &crate::backend::GemvAround<'_, Self::Storage<T>>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        // More rows are faster through the matrix-matrix kernels.
+        if m != 1 {
+            return Ok(false);
+        }
+        gemv_around::run(dst, x, weight, around, m, n, k)
+    }
+
     fn qkv_rope_cache<T: WithDTypeF>(
         q_out: &mut Self::Storage<T>,
         k_cache: &mut Self::Storage<T>,

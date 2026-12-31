@@ -877,3 +877,61 @@ fn bf16_index_select_and_rope() -> Result<()> {
     );
     Ok(())
 }
+
+/// Every combination of operations around a product, against running them one after the other
+/// on the CPU, in f32 from the same values.
+fn check_forward_around<T: xn::WithDTypeF>(k: usize, n: usize, tol: f32) -> Result<()> {
+    use xn::inplace_ops::UnaryOp;
+    use xn::nn::{Around, LayerNorm, Linear};
+    fn run<T: xn::WithDTypeF, S: xn::WithDTypeF, B: xn::Backend>(
+        (k, n): (usize, usize),
+        parts: usize,
+        activation: Option<UnaryOp>,
+        dev: &B,
+    ) -> Result<Vec<f32>> {
+        // Values `T` holds exactly, stored as `S`.
+        let t = |seed: usize, len: usize, scale: f32| -> Vec<S> {
+            let value = |i| ((i * 7919 + seed * 104729) % 2003) as f32 / 1001.0 - 1.0;
+            (0..len).map(|i| S::from_f32(T::from_f32(value(i) * scale).to_f32())).collect()
+        };
+        let has = |bit: usize| parts & (1 << bit) != 0;
+        let x = Tensor::from_vec(t(1, k, 2.0), (1, 1, k), dev)?;
+        let mut linear = Linear::new(Tensor::from_vec(t(2, n * k, 0.2), (n, k), dev)?);
+        if has(0) {
+            linear = linear.with_bias(Tensor::from_vec(t(3, n, 1.0), n, dev)?);
+        }
+        let ln_weight = Tensor::from_vec(t(4, k, 1.0), k, dev)?;
+        let norm = LayerNorm::new(ln_weight, Tensor::from_vec(t(5, k, 0.5), k, dev)?, 1e-5)?;
+        let ada = Tensor::from_vec(t(6, 2 * k + n, 0.5), (1, 1, 2 * k + n), dev)?;
+        let residual = Tensor::from_vec(t(7, n, 1.0), (1, 1, n), dev)?;
+        let around = Around {
+            norm: has(1).then_some(&norm),
+            modulate: has(2).then_some(&ada),
+            activation,
+            residual: has(3).then_some(&residual),
+            gate: has(4).then_some((&ada, 2 * k)),
+        };
+        let out = linear.forward_around(&x, &around)?;
+        assert_eq!(out.dims(), &[1, 1, n]);
+        Ok(out.to_vec()?.into_iter().map(|v| v.to_f32()).collect())
+    }
+    for parts in 0..32 {
+        for activation in [None, Some(UnaryOp::GeluErf), Some(UnaryOp::Silu), Some(UnaryOp::Relu)] {
+            let cpu = run::<T, f32, _>((k, n), parts, activation, &CPU)?;
+            let mt = run::<T, T, _>((k, n), parts, activation, &dev())?;
+            assert_close(&cpu, &mt, tol);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn forward_around() -> Result<()> {
+    // Rows of whole and partial simdgroup rounds, an output that does not fill its simdgroups,
+    // and shapes the kernel leaves to the composed form.
+    for (k, n) in [(384, 1152), (512, 30), (32, 384), (144, 7), (130, 8), (2304, 64)] {
+        check_forward_around::<f32>(k, n, 2e-4)?;
+    }
+    check_forward_around::<half::bf16>(384, 256, 3e-2)?;
+    check_forward_around::<half::f16>(384, 256, 5e-3)
+}
