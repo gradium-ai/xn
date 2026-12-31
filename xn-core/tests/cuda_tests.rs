@@ -2316,3 +2316,108 @@ fn test_packed_bf16_qkv_matches_rope_and_preserves_cache_edges() -> Result<()> {
     }
     Ok(())
 }
+
+/// Every combination of operations around a product, in dense and in q8_0 weights, against
+/// running them one after the other on the CPU, in f32 from the same values.
+fn check_forward_around<T: xn::WithDTypeF>(
+    m: usize,
+    (k, n): (usize, usize),
+    q8: bool,
+    tol: f32,
+) -> Result<()> {
+    use xn::cuda_backend::q8::{Q8Linear, Q8Tensor};
+    use xn::inplace_ops::UnaryOp;
+    use xn::nn::{Around, LayerNorm, Linear};
+    use xn::{CPU, ModuleT, WithDTypeF};
+    // Values `T` holds exactly, stored as `S`.
+    fn t<T: xn::WithDTypeF, S: xn::WithDTypeF>(seed: u32, len: usize, scale: f32) -> Vec<S> {
+        let exact = |v: f32| S::from_f32(T::from_f32(v * scale).to_f32());
+        rand_vec(len, 71 + 2 * seed).into_iter().map(exact).collect()
+    }
+    fn run<T: xn::WithDTypeF, L: ModuleT>(
+        linear: &L,
+        (m, k, n): (usize, usize, usize),
+        parts: usize,
+        activation: Option<UnaryOp>,
+        dev: &L::B,
+    ) -> Result<Vec<f32>> {
+        let has = |bit: usize| parts & (1 << bit) != 0;
+        let x = Tensor::from_vec(t::<T, _>(1, m * k, 4.0), (1, m, k), dev)?;
+        let ln_weight = Tensor::from_vec(t::<T, _>(4, k, 2.0), k, dev)?;
+        let norm =
+            LayerNorm::new(ln_weight, Tensor::from_vec(t::<T, _>(5, k, 1.0), k, dev)?, 1e-5)?;
+        let ada_row = 2 * k + n;
+        let ada = Tensor::from_vec(t::<T, _>(6, m * ada_row, 1.0), (1, m, ada_row), dev)?;
+        let residual = Tensor::from_vec(t::<T, _>(7, m * n, 2.0), (1, m, n), dev)?;
+        let around = Around {
+            norm: has(0).then_some(&norm),
+            modulate: has(1).then_some(&ada),
+            activation,
+            residual: has(2).then_some(&residual),
+            gate: has(3).then_some((&ada, 2 * k)),
+        };
+        let out = linear.forward_around(&x, &around)?;
+        assert_eq!(out.dims(), &[1, m, n]);
+        Ok(out.to_vec()?.into_iter().map(|v| v.to_f32()).collect())
+    }
+    let dev = get_device();
+    let shape = xn::Shape::from((n, k));
+    let mut w: Vec<f32> = t::<T, f32>(2, n * k, 0.4);
+    let quants = Q8Tensor::from_f32(&dev, &w, &shape);
+    if q8 {
+        w = quants.as_ref().unwrap().dequantize::<f32>()?.to_vec()?;
+    }
+    let dense = Tensor::from_vec(w.iter().map(|&w| T::from_f32(w)).collect(), (n, k), &dev)?;
+    let mut quants = quants.ok();
+    for bias in [false, true] {
+        let mut cpu = Linear::new(Tensor::from_vec(w.clone(), (n, k), &CPU)?);
+        let mut gpu = Linear::new(dense.clone());
+        let gpu_bias = Tensor::from_vec(t::<T, T>(3, n, 2.0), n, &dev)?;
+        if bias {
+            cpu = cpu.with_bias(Tensor::from_vec(t::<T, _>(3, n, 2.0), n, &CPU)?);
+            gpu = gpu.with_bias(gpu_bias.clone());
+        }
+        let gpu_q8 = if q8 {
+            let weight = match quants.take() {
+                Some(weight) => weight,
+                None => Q8Tensor::from_f32(&dev, &t::<T, f32>(2, n * k, 0.4), &shape)?,
+            };
+            Some(Q8Linear::new(weight, bias.then_some(gpu_bias)))
+        } else {
+            None
+        };
+        for parts in 0..16 {
+            let ops = [None, Some(UnaryOp::GeluErf), Some(UnaryOp::Silu), Some(UnaryOp::Relu)];
+            for activation in ops {
+                let want = run::<T, _>(&cpu, (m, k, n), parts, activation, &CPU)?;
+                let got = match &gpu_q8 {
+                    Some(layer) => run::<T, _>(layer, (m, k, n), parts, activation, &dev)?,
+                    None => run::<T, _>(&gpu, (m, k, n), parts, activation, &dev)?,
+                };
+                let what =
+                    format!("m={m} k={k} n={n} q8={q8} bias={bias} {parts:04b} {activation:?}");
+                assert_close(&got, &want, tol, &what);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_forward_around_matches_cpu() -> Result<()> {
+    // Rows of whole and partial rounds, of every instantiation of the kernel, outputs that do
+    // not fill a warp or a block, and shapes left to the composed form.
+    for (k, n) in [(512, 1536), (192, 576), (32, 192), (1040, 7), (2048, 30), (130, 8), (2304, 64)]
+    {
+        check_forward_around::<f32>(1, (k, n), false, 2e-4)?;
+    }
+    // Several rows are left to the composed form.
+    check_forward_around::<f32>(3, (512, 40), false, 2e-4)?;
+    check_forward_around::<half::bf16>(1, (384, 256), false, 3e-2)?;
+    check_forward_around::<half::f16>(1, (384, 256), false, 5e-3)?;
+    for (k, n) in [(512, 1536), (2048, 30), (96, 5)] {
+        check_forward_around::<f32>(1, (k, n), true, 2e-4)?;
+    }
+    check_forward_around::<half::bf16>(1, (384, 256), true, 3e-2)?;
+    check_forward_around::<half::f16>(1, (384, 256), true, 5e-3)
+}

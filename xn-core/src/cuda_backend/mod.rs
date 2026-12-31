@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 mod cublaslt;
+mod gemv_around;
 mod kernels;
 pub mod q8;
 pub mod quantization;
@@ -1476,6 +1477,18 @@ impl crate::Backend for Device {
         launch_args.arg(&cs_stride_b);
         unsafe { launch_args.launch(cfg) }?;
         Ok(())
+    }
+
+    fn gemv_around<T: WithDTypeF>(
+        dst: &mut Storage<T>,
+        x: &Storage<T>,
+        weight: &Storage<T>,
+        around: &crate::backend::GemvAround<'_, Storage<T>>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        gemv_around::run(dst, x, gemv_around::Weight::Dense(weight), around, m, n, k)
     }
 
     fn gemm<T: WithDType>(

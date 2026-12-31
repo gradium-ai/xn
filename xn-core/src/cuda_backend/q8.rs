@@ -10,7 +10,8 @@
 //! upload into a quant stream and a scale stream, so that the kernel reads the quants 16 bytes
 //! at a time.
 
-use super::{Device, PTXModule, kernel_name};
+use super::{Device, PTXModule, gemv_around, kernel_name};
+use crate::nn::Around;
 use crate::quantized::GgmlType;
 use crate::quantized::k_quants::{BlockQ8_0, QK8_0};
 use crate::quantized::{GgmlDType, QTensor};
@@ -174,6 +175,23 @@ impl<T: WithDTypeF> Q8Linear<T> {
             None => Ok(out),
         }
     }
+
+    /// [`Self::forward`] with the operations around it, as one kernel for a single row.
+    pub fn forward_around(
+        &self,
+        xs: &Tensor<T, Device>,
+        around: &Around<'_, T, Device>,
+    ) -> Result<Tensor<T, Device>> {
+        let dims = self.weight.shape.dims2()?;
+        let weight = gemv_around::Weight::Q8(&self.weight.qs, &self.weight.scales);
+        let fused = around.fuse(xs, self.bias.as_ref(), dims, |dst, x, around, m| {
+            gemv_around::run(dst, x, weight, around, m, dims.0, dims.1)
+        })?;
+        match fused {
+            Some(ys) => Ok(ys),
+            None => around.compose(xs, |xs| self.forward(xs)),
+        }
+    }
 }
 
 impl<T: WithDTypeF> crate::ModuleT for Q8Linear<T> {
@@ -181,6 +199,13 @@ impl<T: WithDTypeF> crate::ModuleT for Q8Linear<T> {
     type B = Device;
     fn forward(&self, xs: &Tensor<T, Device>) -> Result<Tensor<T, Device>> {
         self.forward(xs)
+    }
+    fn forward_around(
+        &self,
+        xs: &Tensor<T, Device>,
+        around: &Around<'_, T, Device>,
+    ) -> Result<Tensor<T, Device>> {
+        self.forward_around(xs, around)
     }
 }
 
