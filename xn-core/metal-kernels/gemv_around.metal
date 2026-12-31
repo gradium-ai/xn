@@ -12,6 +12,8 @@
 // same quads of the weight's row, so that with a LayerNorm the quads a lane normalizes are those
 // it multiplies: the mean and variance are two sums over the simdgroup, computed again in each
 // one, which is cheaper than sharing them across a barrier.
+//
+// The weight is dense, `n * k` SCALARs, or q8_0: `n * k` quants and one f16 scale per 32.
 
 // Input quads a lane can hold for the LayerNorm: the largest normalized row is 128 times this.
 #define GA_MAX_ROUNDS 16u
@@ -23,7 +25,9 @@ constant bool GA_BIAS [[function_constant(3)]];
 constant uint GA_ACT [[function_constant(4)]];
 constant bool GA_RESIDUAL [[function_constant(5)]];
 constant bool GA_GATE [[function_constant(6)]];
+constant bool GA_Q8 [[function_constant(7)]];
 
+constant bool GA_DENSE = !GA_Q8;
 constant bool GA_ADA = GA_MODULATE || GA_GATE;
 constant uint GA_QUADS = GA_K / 4u;
 constant uint GA_ROUNDS = (GA_QUADS + 31u) / 32u;
@@ -37,14 +41,16 @@ struct GemvAroundPc {
 
 kernel void gemv_around(
     device const SCALAR4 *x [[buffer(0)]],
-    device const SCALAR4 *w [[buffer(1)]],
+    device const SCALAR4 *w [[buffer(1), function_constant(GA_DENSE)]],
+    device const char4 *qs [[buffer(1), function_constant(GA_Q8)]],
     device const SCALAR4 *ln_w [[buffer(2), function_constant(GA_NORM)]],
     device const SCALAR4 *ln_b [[buffer(3), function_constant(GA_NORM)]],
     device const SCALAR *ada [[buffer(4), function_constant(GA_ADA)]],
     device const SCALAR *bias [[buffer(5), function_constant(GA_BIAS)]],
     device const SCALAR *residual [[buffer(6), function_constant(GA_RESIDUAL)]],
     device SCALAR *dst [[buffer(7)]],
-    constant GemvAroundPc &pc [[buffer(8)]],
+    device const half *scales [[buffer(8), function_constant(GA_Q8)]],
+    constant GemvAroundPc &pc [[buffer(9)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint sgs [[simdgroups_per_threadgroup]],
@@ -89,7 +95,9 @@ kernel void gemv_around(
         uint q = lane + 32u * i;
         if (q < GA_QUADS) {
             float4 xq = GA_NORM ? xs[i] : LOAD4(xr[q]);
-            acc += dot(LOAD4(w[row * GA_QUADS + q]), xq);
+            uint at = row * GA_QUADS + q;
+            acc += GA_Q8 ? float(scales[at / 8u]) * dot(float4(qs[at]), xq)
+                         : dot(LOAD4(w[at]), xq);
         }
     }
     float y = simd_sum(acc);

@@ -980,3 +980,80 @@ fn qkv_sdpa_decode() -> Result<()> {
     check_qkv_sdpa_decode::<half::bf16>(1.5e-2)?;
     check_qkv_sdpa_decode::<half::f16>(5e-3)
 }
+
+fn check_q8_0_weights<T: xn::WithDTypeF>(tol: f32) -> Result<()> {
+    use xn::inplace_ops::UnaryOp;
+    use xn::metal_backend::q8::Q8;
+    use xn::nn::{Around, LayerNorm, Linear};
+    use xn::{BackendQ, ModuleT, WithDTypeF};
+    let dev = dev();
+    let (n, k) = (96, 512);
+    let t = |seed: usize, len: usize| -> Vec<f32> {
+        // Values `T` holds exactly.
+        let value = |i| ((i * 7919 + seed * 104729) % 2003) as f32 / 1001.0 - 1.0;
+        (0..len).map(|i| T::from_f32(value(i)).to_f32()).collect()
+    };
+    // Small enough that the sums do not outgrow the 16-bit formats' precision.
+    let w: Vec<f32> = t(1, n * k).into_iter().map(|w| w / 16.0).collect();
+    let bias = t(2, n);
+    fn quantized<T: xn::WithDTypeF>(
+        w: &[f32],
+        bias: &[f32],
+        dev: &Mt,
+    ) -> Result<<Q8<T> as BackendQ>::LinearQ> {
+        let t = |v: &[f32]| v.iter().map(|&v| T::from_f32(v)).collect::<Vec<T>>();
+        let (n, k) = (bias.len(), w.len() / bias.len());
+        let linear = Linear::new(Tensor::from_vec(t(w), (n, k), dev)?);
+        Q8::<T>::from_linear(linear.with_bias(Tensor::from_vec(t(bias), n, dev)?))
+    }
+    let layer = quantized::<T>(&w, &bias, &dev)?;
+    let dense = quantized::<f32>(&w, &bias, &dev)?.dequantize()?.to_vec()?;
+    assert!(dense.iter().zip(&w).all(|(a, b)| (a - b).abs() < 3e-4));
+    // Rows multiplied by the quants, then more than that, through a dense weight: both match the
+    // CPU on the dequantized weight.
+    let cpu = Linear::new(Tensor::from_vec(dense, (n, k), &CPU)?)
+        .with_bias(Tensor::from_vec(bias, n, &CPU)?);
+    for m in [1, 3, 16, 40] {
+        let x = t(3, m * k);
+        let want = cpu.forward(&Tensor::from_vec(x.clone(), (1, m, k), &CPU)?)?;
+        let x = x.into_iter().map(T::from_f32).collect();
+        let got = layer.forward(&Tensor::from_vec(x, (1, m, k), &dev)?)?;
+        assert_eq!(got.dims(), want.dims());
+        let got: Vec<f32> = got.to_vec()?.into_iter().map(|v| v.to_f32()).collect();
+        assert_close(&want.to_vec()?, &got, tol);
+        // With the operations around it.
+        fn around<L: ModuleT>(
+            layer: &L,
+            (m, n, k): (usize, usize, usize),
+            t: impl Fn(usize, usize) -> Vec<f32>,
+            dev: &L::B,
+        ) -> Result<Vec<f32>> {
+            let t = |seed, len| t(seed, len).into_iter().map(L::T::from_f32).collect::<Vec<_>>();
+            let norm = LayerNorm::new(
+                Tensor::from_vec(t(4, k), k, dev)?,
+                Tensor::from_vec(t(5, k), k, dev)?,
+                1e-5,
+            )?;
+            let residual = Tensor::from_vec(t(6, m * n), (1, m, n), dev)?;
+            let around = Around {
+                norm: Some(&norm),
+                activation: Some(UnaryOp::GeluErf),
+                residual: Some(&residual),
+                ..Default::default()
+            };
+            let x = Tensor::from_vec(t(7, m * k), (1, m, k), dev)?;
+            let out = layer.forward_around(&x, &around)?.to_vec()?;
+            Ok(out.into_iter().map(|v| v.to_f32()).collect())
+        }
+        let (want, got) = (around(&cpu, (m, n, k), t, &CPU)?, around(&layer, (m, n, k), t, &dev)?);
+        assert_close(&want, &got, tol);
+    }
+    Ok(())
+}
+
+#[test]
+fn q8_0_weights_match_cpu() -> Result<()> {
+    check_q8_0_weights::<f32>(1e-4)?;
+    check_q8_0_weights::<half::bf16>(3e-2)?;
+    check_q8_0_weights::<half::f16>(5e-3)
+}

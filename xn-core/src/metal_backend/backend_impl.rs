@@ -941,7 +941,7 @@ impl crate::Backend for Device {
         if m != 1 {
             return Ok(false);
         }
-        gemv_around::run(dst, x, weight, around, m, n, k)
+        gemv_around::run(dst, x, gemv_around::Weight::Dense(weight), around, m, n, k)
     }
 
     fn qkv_rope_cache<T: WithDTypeF>(
