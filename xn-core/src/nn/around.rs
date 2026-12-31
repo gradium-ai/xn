@@ -1,3 +1,4 @@
+use crate::backend::GemvAround;
 use crate::inplace_ops::UnaryOp;
 use crate::nn::LayerNorm;
 use crate::{Backend, Result, Tensor, WithDTypeF};
@@ -55,5 +56,83 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
         let width = ys.dim(crate::D::Minus1)?;
         let gate = ada.narrow(crate::D::Minus1, offset..offset + width)?.contiguous()?;
         residual.add(&gate.broadcast_mul(&ys)?)
+    }
+
+    /// Allocate the output of `xs` through an `[n, k]` layer and hand the storages to `run`,
+    /// with the number of rows. `None` when the parts do not have the shapes the fused form
+    /// takes, or when `run` returns false.
+    pub(crate) fn fuse(
+        &self,
+        xs: &Tensor<T, B>,
+        bias: Option<&Tensor<T, B>>,
+        (n, k): (usize, usize),
+        run: impl FnOnce(
+            &mut B::Storage<T>,
+            &B::Storage<T>,
+            &GemvAround<'_, B::Storage<T>>,
+            usize,
+        ) -> Result<bool>,
+    ) -> Result<Option<Tensor<T, B>>> {
+        let Some((&last, lead)) = xs.dims().split_last() else { return Ok(None) };
+        let norm = match self.norm {
+            None => None,
+            Some(norm) => match norm.standard() {
+                Some(norm) => Some(norm),
+                None => return Ok(None),
+            },
+        };
+        let modulate = self.modulate.filter(|_| norm.is_some());
+        let gate = self.gate.filter(|_| self.residual.is_some());
+        // Rows laid out as those of `xs`, of any width.
+        let row = |t: &Tensor<T, B>| {
+            t.dims().split_last().filter(|(_, l)| *l == lead).map(|(&width, _)| width)
+        };
+        let mut ada_stride = 0;
+        for (ada, end) in
+            modulate.map(|a| (a, 2 * k)).into_iter().chain(gate.map(|(a, offset)| (a, offset + n)))
+        {
+            match row(ada) {
+                Some(w) if w >= end && (ada_stride == 0 || ada_stride == w) => ada_stride = w,
+                _ => return Ok(None),
+            }
+        }
+        if last != k
+            || norm.is_some_and(|(w, b, _)| w.elem_count() != k || b.elem_count() != k)
+            || bias.is_some_and(|b| b.elem_count() != n)
+            || self.residual.is_some_and(|r| row(r) != Some(n))
+        {
+            return Ok(None);
+        }
+        let m = lead.iter().product();
+        let mut out_dims = lead.to_vec();
+        out_dims.push(n);
+        let out: Tensor<T, B> = unsafe { Tensor::alloc_uninit(out_dims, xs.device()) }?;
+        fn storage<T: WithDTypeF, B: Backend>(
+            t: Option<&Tensor<T, B>>,
+        ) -> Result<Option<std::sync::RwLockReadGuard<'_, B::Storage<T>>>> {
+            t.map(|t| t.storage()).transpose()
+        }
+        let done = {
+            let norm_w = storage(norm.map(|(w, ..)| w))?;
+            let norm_b = storage(norm.map(|(_, b, _)| b))?;
+            let modulate = storage(modulate)?;
+            let bias = storage(bias)?;
+            let residual = storage(self.residual)?;
+            let gate_ada = storage(gate.map(|(ada, _)| ada))?;
+            let around = GemvAround {
+                norm: match (&norm_w, &norm_b, norm) {
+                    (Some(w), Some(b), Some((.., eps))) => Some((&**w, &**b, eps)),
+                    _ => None,
+                },
+                modulate: modulate.as_deref(),
+                bias: bias.as_deref(),
+                activation: self.activation,
+                residual: residual.as_deref(),
+                gate: gate_ada.as_deref().zip(gate.map(|(_, offset)| offset)),
+                ada_stride,
+            };
+            run(&mut *out.storage_mut()?, &*xs.storage()?, &around, m)?
+        };
+        Ok(done.then_some(out))
     }
 }

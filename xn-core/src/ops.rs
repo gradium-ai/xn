@@ -380,6 +380,49 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
         Ok(handled.then_some(q_out))
     }
 
+    /// One decode step of attention from the packed projection, `self` of shape
+    /// `[b, 1, 3 * h * d]`: [`Self::qkv_rope_cache`] at position `past` of the caches, shaped
+    /// `[b, cache_cap, h, d]`, then [`Self::sdpa_decode`] over the positions up to and including
+    /// it. Returns `[b, 1, h * d]`, or `None` when the backend does not have it as one pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_sdpa_decode(
+        &self,
+        k_cache: &Self,
+        v_cache: &Self,
+        cos: &Self,
+        sin: &Self,
+        h: usize,
+        d: usize,
+        past: usize,
+        scale: f32,
+    ) -> Result<Option<Self>> {
+        let (b, t, three_hd) = self.dims3()?;
+        let (rows, half) = cos.dims2()?;
+        let (kb, cache_cap, kh, kd) = k_cache.dims4()?;
+        if t != 1
+            || three_hd != 3 * h * d
+            || rows == 0
+            || 2 * half != d
+            || sin.dims() != cos.dims()
+            || (kb, kh, kd) != (b, h, d)
+            || v_cache.dims() != k_cache.dims()
+            || past >= cache_cap
+        {
+            return Ok(None);
+        }
+        let out = unsafe { Tensor::alloc_uninit((b, 1, h * d), self.device()) }?;
+        let handled = {
+            let mut dst = out.storage_mut()?;
+            let mut ks = k_cache.storage_mut()?;
+            let mut vs = v_cache.storage_mut()?;
+            let (qkv, cos, sin) = (self.storage()?, cos.storage()?, sin.storage()?);
+            B::qkv_sdpa_decode(
+                &mut *dst, &mut *ks, &mut *vs, &*qkv, &*cos, &*sin, b, h, d, cache_cap, past, scale,
+            )?
+        };
+        Ok(handled.then_some(out))
+    }
+
     /// Fused streaming ConvTranspose1d overlap-add + crop + optional bias add (`pt <= out_len`).
     /// `self` is `y [b, c, out_len + pt]`, `prev_partial` is `[b, c, pt]`.
     /// Returns `Ok(Some((out, new_partial)))` if handled by the backend.

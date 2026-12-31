@@ -27,6 +27,9 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
+mod gemv_around;
+pub mod q8;
+
 /// Shared dtype prelude, prepended to the concatenated kernel sources.
 const DTYPE_SRC: &str = include_str!("../../metal-kernels/dtype.metal");
 
@@ -74,6 +77,9 @@ const KERNEL_SRCS: &[&str] = &[
     include_str!("../../metal-kernels/gated_residual.metal"),
     include_str!("../../metal-kernels/qkv_rope_cache.metal"),
     include_str!("../../metal-kernels/convtr_overlap_add.metal"),
+    include_str!("../../metal-kernels/gemv_around.metal"),
+    include_str!("../../metal-kernels/qkv_sdpa_decode.metal"),
+    include_str!("../../metal-kernels/dequant_q8.metal"),
 ];
 
 /// The dtype-generic kernels (integer arithmetic or pure data movement); only
@@ -137,6 +143,10 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
         "layernorm_modulate" => (5, wg1d, Dt::Float),
         "gated_residual" => (4, wg1d, Dt::Float),
         "qkv_rope_cache" => (6, wg1d, Dt::Float),
+        "qkv_sdpa_decode_d32" | "qkv_sdpa_decode_d64" | "qkv_sdpa_decode_d128" => {
+            (6, wg1d, Dt::Float)
+        }
+        "dequant_q8" => (3, wg1d, Dt::Float),
         "convtr_overlap_add" => (5, wg1d, Dt::Float),
         "gemm_tiled" => (3, (16, 16, 1), Dt::Float),
         "gemv" => (3, wg1d, Dt::Float),
@@ -159,6 +169,8 @@ fn kernel_def(name: &str) -> Option<KernelDef<'_>> {
 }
 
 const WORKGROUP_SIZE: u32 = 256;
+// `qkv_sdpa_decode` sizes its threadgroup memory for this many threads.
+const _: () = assert!(WORKGROUP_SIZE == 256);
 
 fn mtlerr<E: std::fmt::Debug>(context: &str) -> impl Fn(E) -> crate::Error + '_ {
     move |e| crate::Error::msg(format!("metal: {context}: {e:?}"))
@@ -381,6 +393,7 @@ pub struct DeviceInner {
     /// `bfloat`) so the caller falls back to the generic kernels without
     /// retrying.
     mlx_pipelines: Mutex<HashMap<String, Option<metal::ComputePipelineState>>>,
+    gemv_around_pipelines: Mutex<HashMap<gemv_around::Variant, metal::ComputePipelineState>>,
     pool: Mutex<BufferPool>,
     ctx: Mutex<OpCtx>,
     /// Monotonic batch sequence number of the current open (uncommitted) command buffer.
@@ -473,6 +486,7 @@ impl Device {
             mlx_gemv_library,
             pipelines: Mutex::new(HashMap::new()),
             mlx_pipelines: Mutex::new(HashMap::new()),
+            gemv_around_pipelines: Mutex::new(HashMap::new()),
             pool: Mutex::new(BufferPool::default()),
             ctx: Mutex::new(OpCtx {
                 cmd_buffer: None,
