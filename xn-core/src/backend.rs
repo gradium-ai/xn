@@ -17,6 +17,9 @@ pub trait ThreadSafe {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> ThreadSafe for T {}
 
+/// Waits for a copy to the host queued by [`Backend::start_read`] and returns it.
+pub type Read<T> = Box<dyn FnOnce() -> Result<Vec<T>> + Send>;
+
 pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
     type Storage<T: crate::WithDType>: Sized + ThreadSafe + 'static;
 
@@ -74,6 +77,16 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         src: &Self::Storage<T>,
         len: usize,
     ) -> Result<std::borrow::Cow<'_, [T]>>;
+
+    /// Queue a copy of the first `len` values to the host, for the returned closure to wait for,
+    /// so work queued in the meantime does not delay it. `None` when the backend has no such
+    /// copy, and [`Backend::data`] is the way.
+    fn start_read<T: crate::WithDType>(
+        _src: &Self::Storage<T>,
+        _len: usize,
+    ) -> Result<Option<Read<T>>> {
+        Ok(None)
+    }
 
     fn inplace_unary<T: crate::WithDTypeF>(
         dst: &mut Self::Storage<T>,

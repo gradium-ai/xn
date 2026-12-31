@@ -7,7 +7,8 @@ pub mod quantization;
 use crate::{BinaryOp, DType, Result, UnaryOp, WithDType, WithDTypeF};
 use cudarc::cublas::{Gemm, GemmConfig, StridedBatchedConfig};
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, HostSlice, LaunchConfig,
+    PinnedHostSlice, PushKernelArg, SyncOnDrop,
 };
 use half::{bf16, f16};
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,75 @@ pub struct DeviceInner {
     /// from these buffers through device-to-device copies, which are legal
     /// inside a capture while a pageable host copy is not.
     htod_cache: HtodCache,
+    /// Page-locked slots small transfers are staged in, see [`Pinned`].
+    pinned: Mutex<Pinned>,
+}
+
+/// Largest transfer, in bytes, staged in page-locked memory.
+const PINNED_BYTES: usize = 4096;
+/// Upload slots. An upload waits only when this many later ones are still queued.
+const PINNED_UPLOADS: usize = 32;
+
+/// Page-locked host memory. The driver may hold the host back until a stream has caught up when
+/// it copies from or to pageable memory; with these the copy is queued like a kernel.
+#[derive(Default)]
+struct Pinned {
+    uploads: std::collections::VecDeque<PinnedSlot>,
+    reads: Vec<PinnedSlot>,
+}
+
+/// [`PINNED_BYTES`] of page-locked memory and the event of the last copy that used them. The
+/// slice's own event is not enough: cudarc records it only with event tracking on, which
+/// [`Device::new`] turns off.
+struct PinnedSlot {
+    data: PinnedHostSlice<u8>,
+    copied: cudarc::driver::CudaEvent,
+}
+
+impl PinnedSlot {
+    fn new(cuda: &Arc<CudaContext>) -> Result<Self> {
+        // SAFETY: every byte handed out is written first, by the host or by a copy.
+        let data = unsafe { cuda.alloc_pinned::<u8>(PINNED_BYTES) }?;
+        Ok(Self { data, copied: cuda.new_event(None)? })
+    }
+
+    /// The bytes, once the last copy is done with them.
+    fn wait(&mut self) -> Result<&mut [u8]> {
+        self.copied.synchronize()?;
+        Ok(self.data.as_mut_slice()?)
+    }
+}
+
+impl Drop for PinnedSlot {
+    fn drop(&mut self) {
+        // The memory is freed next, so a copy must not still be using it.
+        let _ = self.copied.synchronize();
+    }
+}
+
+/// The first bytes of a slot, as a copy's source or destination.
+struct Prefix<'a>(&'a mut PinnedHostSlice<u8>, usize);
+
+impl HostSlice<u8> for Prefix<'_> {
+    fn len(&self) -> usize {
+        self.1
+    }
+
+    unsafe fn stream_synced_slice<'a>(
+        &'a self,
+        stream: &'a CudaStream,
+    ) -> (&'a [u8], SyncOnDrop<'a>) {
+        let (slice, sync) = unsafe { self.0.stream_synced_slice(stream) };
+        (&slice[..self.1], sync)
+    }
+
+    unsafe fn stream_synced_mut_slice<'a>(
+        &'a mut self,
+        stream: &'a CudaStream,
+    ) -> (&'a mut [u8], SyncOnDrop<'a>) {
+        let (slice, sync) = unsafe { self.0.stream_synced_mut_slice(stream) };
+        (&mut slice[..self.1], sync)
+    }
 }
 
 pub struct CudaEvent {
@@ -163,6 +233,7 @@ impl Device {
             curand: Mutex::new(CudaRng(curand)),
             htod_mode: std::sync::atomic::AtomicU8::new(0),
             htod_cache: Mutex::new(std::collections::HashMap::new()),
+            pinned: Mutex::new(Pinned::default()),
         })))
     }
 
@@ -189,12 +260,18 @@ impl Device {
     ) -> Result<CudaSlice<T>> {
         use std::sync::atomic::Ordering;
         let mode = self.htod_mode.load(Ordering::Relaxed);
-        if mode == htod_mode::PASSTHROUGH {
-            return Ok(self.stream.clone_htod(v)?);
-        }
+        // SAFETY: `DeviceRepr` types are plain data.
         let bytes = unsafe {
             std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v))
         };
+        if mode == htod_mode::PASSTHROUGH {
+            if bytes.is_empty() || bytes.len() > PINNED_BYTES {
+                return Ok(self.stream.clone_htod(v)?);
+            }
+            let mut out = unsafe { self.stream.alloc::<T>(v.len()) }?;
+            self.upload_pinned(bytes, &mut out)?;
+            return Ok(out);
+        }
         let key = (std::any::type_name::<T>(), bytes.to_vec());
         let mut cache = self.htod_cache.lock().unwrap();
         if mode == htod_mode::RECORD && !cache.contains_key(&key) {
@@ -217,6 +294,27 @@ impl Device {
         let mut out = unsafe { self.stream.alloc::<T>(v.len()) }?;
         self.stream.memcpy_dtod(staged, &mut out)?;
         Ok(out)
+    }
+
+    /// Queue the upload of `bytes`, at most [`PINNED_BYTES`] of them, to the start of `dst`.
+    fn upload_pinned<T: cudarc::driver::DeviceRepr>(
+        &self,
+        bytes: &[u8],
+        dst: &mut CudaSlice<T>,
+    ) -> Result<()> {
+        let mut pinned = self.pinned.lock().unwrap();
+        let mut slot = match pinned.uploads.len() {
+            PINNED_UPLOADS.. => pinned.uploads.pop_front().expect("checked"),
+            _ => PinnedSlot::new(&self.cuda)?,
+        };
+        // Waits for the slot's previous upload, the oldest one queued.
+        slot.wait()?[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `bytes` is a whole number of `T`s and `dst` holds as many.
+        let mut dst = unsafe { dst.transmute_mut::<u8>(bytes.len()) }.expect("the size fits");
+        self.stream.memcpy_htod(&Prefix(&mut slot.data, bytes.len()), &mut dst)?;
+        slot.copied.record(&self.stream)?;
+        pinned.uploads.push_back(slot);
+        Ok(())
     }
 
     fn set_htod_mode(&self, from: u8, to: u8, op: &str) -> Result<()> {
@@ -932,6 +1030,41 @@ impl crate::Backend for Device {
     fn from_vec<T: WithDType>(v: Vec<T>, dev: &Self) -> Result<Self::Storage<T>> {
         let data = dev.cached_htod(&v)?;
         Ok(Storage { data, device: dev.clone() })
+    }
+
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn start_read<T: WithDType>(
+        src: &Self::Storage<T>,
+        len: usize,
+    ) -> Result<Option<crate::backend::Read<T>>> {
+        let bytes = len * std::mem::size_of::<T>();
+        if len == 0 || bytes > PINNED_BYTES {
+            return Ok(None);
+        }
+        let dev = src.device.clone();
+        let slot = dev.pinned.lock().unwrap().reads.pop();
+        let mut slot = match slot {
+            Some(slot) => slot,
+            None => PinnedSlot::new(&dev.cuda)?,
+        };
+        // SAFETY: any bytes are valid `u8`s.
+        let data = unsafe { src.data.transmute::<u8>(bytes) }.expect("the size fits");
+        dev.stream.memcpy_dtoh(&data, &mut Prefix(&mut slot.data, bytes))?;
+        slot.copied.record(&dev.stream)?;
+        Ok(Some(Box::new(move || {
+            let mut out = Vec::<T>::with_capacity(len);
+            let data = &slot.wait()?[..bytes];
+            // SAFETY: `data` holds the bytes of `len` values of `T`, which is plain data.
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), out.as_mut_ptr() as *mut u8, bytes);
+                out.set_len(len);
+            }
+            dev.pinned.lock().unwrap().reads.push(slot);
+            Ok(out)
+        })))
     }
 
     fn fill<T: WithDType>(dst: &mut Self::Storage<T>, elem: T, len: usize) -> Result<()> {
