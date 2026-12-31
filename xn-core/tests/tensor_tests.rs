@@ -2865,3 +2865,61 @@ fn test_sdpa_decode_and_gemm_bias_impl<B: Backend>(dev: &B) -> Result<()> {
     Ok(())
 }
 test_all_backends!(test_sdpa_decode_and_gemm_bias, test_sdpa_decode_and_gemm_bias_impl);
+
+/// `forward_around` runs the parts it is given, in order, and leaves out the others.
+#[test]
+fn forward_around_composes_its_parts() -> Result<()> {
+    use xn::CPU;
+    use xn::ModuleT;
+    use xn::inplace_ops::UnaryOp;
+    use xn::nn::{Around, LayerNorm, Linear};
+    let (m, n, k) = (2, 3, 4);
+    let t = |seed: usize, len: usize| -> Vec<f32> {
+        (0..len).map(|i| ((i * 37 + seed * 11) % 23) as f32 / 11.0 - 1.0).collect()
+    };
+    let linear = Linear::new(Tensor::from_vec(t(1, n * k), (n, k), &CPU)?)
+        .with_bias(Tensor::from_vec(t(2, n), n, &CPU)?);
+    let norm = LayerNorm::new(
+        Tensor::from_vec(t(3, k), k, &CPU)?,
+        Tensor::from_vec(t(4, k), k, &CPU)?,
+        1e-5,
+    )?;
+    let x = Tensor::from_vec(t(5, m * k), (m, k), &CPU)?;
+    let around_linear = |around: &Around<_, _>| ModuleT::forward_around(&linear, &x, around);
+    // `[shift, scale, gate]`.
+    let ada = Tensor::from_vec(t(6, m * (2 * k + n)), (m, 2 * k + n), &CPU)?;
+    let gate = ada.narrow(1, 2 * k..2 * k + n)?.contiguous()?;
+    let residual = Tensor::from_vec(t(7, m * n), (m, n), &CPU)?;
+
+    let plain = around_linear(&Around::default())?;
+    assert_eq!(plain.to_vec()?, linear.forward(&x)?.to_vec()?);
+
+    let around =
+        Around { norm: Some(&norm), activation: Some(UnaryOp::GeluErf), ..Default::default() };
+    let want = linear.forward(&norm.forward(&x)?)?.gelu_erf()?;
+    assert_eq!(around_linear(&around)?.to_vec()?, want.to_vec()?);
+
+    let around = Around { residual: Some(&residual), ..Default::default() };
+    let want = residual.add(&linear.forward(&x)?)?;
+    assert_eq!(around_linear(&around)?.to_vec()?, want.to_vec()?);
+
+    let around = Around {
+        norm: Some(&norm),
+        modulate: Some(&ada),
+        activation: Some(UnaryOp::Silu),
+        residual: Some(&residual),
+        gate: Some((&ada, 2 * k)),
+    };
+    let ys = linear.forward(&norm.forward_modulate(&x, &ada)?)?.silu()?;
+    let want = residual.add(&gate.broadcast_mul(&ys)?)?;
+    let got = around_linear(&around)?.to_vec()?;
+    assert!(got.iter().zip(&want.to_vec()?).all(|(a, b)| (a - b).abs() < 1e-6));
+
+    // One gate for every row, of a lower rank than the output.
+    let ada = Tensor::from_vec(t(8, k + n), k + n, &CPU)?;
+    let around = Around { residual: Some(&residual), gate: Some((&ada, k)), ..Default::default() };
+    let gate = ada.narrow(0, k..k + n)?.contiguous()?;
+    let want = residual.add(&gate.broadcast_mul(&linear.forward(&x)?)?)?;
+    assert_eq!(around_linear(&around)?.to_vec()?, want.to_vec()?);
+    Ok(())
+}

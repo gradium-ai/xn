@@ -477,6 +477,20 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         Ok(false)
     }
 
+    /// Optional `m` rows through a dense `[n, k]` weight, fused with the operations around the
+    /// product: see [`GemvAround`]. `x` and `dst` are contiguous, `m * k` and `m * n`.
+    fn gemv_around<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _x: &Self::Storage<T>,
+        _weight: &Self::Storage<T>,
+        _around: &GemvAround<'_, Self::Storage<T>>,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Optional fused packed-QKV split + interleaved RoPE on Q and K + direct KV-cache write.
     /// `qkv` is `[b, t, 3 * h * d]`, `cos`/`sin` are `[t, d / 2]`.
     /// When `bhtd == false`: `q_out` is `[b, t, h, d]`, caches are `[b, cache_cap, h, d]`.
@@ -500,6 +514,27 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         Ok(false)
     }
 
+    /// Optional [`Backend::qkv_rope_cache`] for one position (`t == 1`, `bhtd == false`) fused
+    /// with [`Backend::sdpa_decode`] over the `past` positions before it and itself. `dst` is
+    /// `[b, h * d]`.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_sdpa_decode<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _k_cache: &mut Self::Storage<T>,
+        _v_cache: &mut Self::Storage<T>,
+        _qkv: &Self::Storage<T>,
+        _cos: &Self::Storage<T>,
+        _sin: &Self::Storage<T>,
+        _b: usize,
+        _h: usize,
+        _d: usize,
+        _cache_cap: usize,
+        _past: usize,
+        _scale: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Optional fused streaming ConvTranspose1d finalize (`pt <= out_len`):
     /// `out[row, i] = y[row, i] + (i < pt ? prev_partial[row, i] : 0) + (bias ? bias[ch] : 0)`
     /// `new_partial[row, i] = y[row, out_len + i]` for `i < pt`.
@@ -517,4 +552,21 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
     ) -> Result<bool> {
         Ok(false)
     }
+}
+
+/// The operations around the product of [`Backend::gemv_around`]:
+/// `residual + gate * activation(weight * modulate(norm(x)) + bias)`, each part optional.
+pub struct GemvAround<'a, S> {
+    /// LayerNorm of the input: `(weight, bias, eps)`.
+    pub norm: Option<(&'a S, &'a S, f32)>,
+    /// `x * (1 + ada[r * ada_stride + k + c]) + ada[r * ada_stride + c]`, after the norm.
+    pub modulate: Option<&'a S>,
+    pub bias: Option<&'a S>,
+    pub activation: Option<UnaryOp>,
+    /// Added to the output, laid out as it is.
+    pub residual: Option<&'a S>,
+    /// `(ada, offset)`: the output is scaled by `ada[r * ada_stride + offset + c]` before
+    /// `residual` is added.
+    pub gate: Option<(&'a S, usize)>,
+    pub ada_stride: usize,
 }
