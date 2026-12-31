@@ -151,6 +151,17 @@ impl<M: ModuleT> ModuleT for Option<&M> {
             Some(m) => m.forward(xs),
         }
     }
+
+    fn forward_around(
+        &self,
+        xs: &Tensor<Self::T, Self::B>,
+        around: &nn::Around<'_, Self::T, Self::B>,
+    ) -> Result<Tensor<Self::T, Self::B>> {
+        match self {
+            None => around.compose(xs, |xs| Ok(xs.clone())),
+            Some(m) => m.forward_around(xs, around),
+        }
+    }
 }
 
 pub trait BackendQ: Clone + 'static {
