@@ -18,7 +18,7 @@ pub struct Around<'a, T: WithDTypeF, B: Backend> {
     /// Added to the output.
     pub residual: Option<&'a Tensor<T, B>>,
     /// adaLN's modulation and where its gate starts, which scales what is added to `residual`.
-    /// Read only with `residual`.
+    /// Read only with `residual`. One dimension, such as a layer scale's, serves every row.
     pub gate: Option<(&'a Tensor<T, B>, usize)>,
 }
 
@@ -87,13 +87,18 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
         let row = |t: &Tensor<T, B>| {
             t.dims().split_last().filter(|(_, l)| *l == lead).map(|(&width, _)| width)
         };
-        let mut ada_stride = 0;
+        let mut ada_stride = None;
         for (ada, end) in
             modulate.map(|a| (a, 2 * k)).into_iter().chain(gate.map(|(a, offset)| (a, offset + n)))
         {
-            match row(ada) {
-                Some(w) if w >= end && (ada_stride == 0 || ada_stride == w) => ada_stride = w,
+            let stride = match row(ada) {
+                Some(w) if w >= end => w,
+                // One row for all of them.
+                _ if ada.rank() == 1 && ada.elem_count() >= end => 0,
                 _ => return Ok(None),
+            };
+            if *ada_stride.get_or_insert(stride) != stride {
+                return Ok(None);
             }
         }
         if last != k
@@ -129,7 +134,7 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
                 activation: self.activation,
                 residual: residual.as_deref(),
                 gate: gate_ada.as_deref().zip(gate.map(|(_, offset)| offset)),
-                ada_stride,
+                ada_stride: ada_stride.unwrap_or(0),
             };
             run(&mut *out.storage_mut()?, &*xs.storage()?, &around, m)?
         };

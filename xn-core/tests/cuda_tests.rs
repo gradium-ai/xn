@@ -2348,13 +2348,16 @@ fn check_forward_around<T: xn::WithDTypeF>(
             LayerNorm::new(ln_weight, Tensor::from_vec(t::<T, _>(5, k, 1.0), k, dev)?, 1e-5)?;
         let ada_row = 2 * k + n;
         let ada = Tensor::from_vec(t::<T, _>(6, m * ada_row, 1.0), (1, m, ada_row), dev)?;
+        let scale = Tensor::from_vec(t::<T, _>(8, n, 1.0), n, dev)?;
         let residual = Tensor::from_vec(t::<T, _>(7, m * n, 2.0), (1, m, n), dev)?;
+        // Without a modulation, the gate is one row for all, as a layer scale is.
+        let gate = if has(1) { (&ada, 2 * k) } else { (&scale, 0) };
         let around = Around {
             norm: has(0).then_some(&norm),
             modulate: has(1).then_some(&ada),
             activation,
             residual: has(2).then_some(&residual),
-            gate: has(3).then_some((&ada, 2 * k)),
+            gate: has(3).then_some(gate),
         };
         let out = linear.forward_around(&x, &around)?;
         assert_eq!(out.dims(), &[1, m, n]);
@@ -2411,8 +2414,11 @@ fn test_forward_around_matches_cpu() -> Result<()> {
     {
         check_forward_around::<f32>(1, (k, n), false, 2e-4)?;
     }
-    // Several rows are left to the composed form.
-    check_forward_around::<f32>(3, (512, 40), false, 2e-4)?;
+    for (m, k, n) in [(16, 128, 384), (3, 512, 40), (17, 512, 17), (25, 48, 1), (4, 528, 8)] {
+        check_forward_around::<f32>(m, (k, n), false, 2e-4)?;
+    }
+    check_forward_around::<half::bf16>(12, (384, 256), false, 3e-2)?;
+    check_forward_around::<half::f16>(12, (384, 256), false, 5e-3)?;
     check_forward_around::<half::bf16>(1, (384, 256), false, 3e-2)?;
     check_forward_around::<half::f16>(1, (384, 256), false, 5e-3)?;
     for (k, n) in [(512, 1536), (2048, 30), (96, 5)] {

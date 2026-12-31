@@ -944,11 +944,13 @@ template <> struct WeightRow<int8_t> {
 #define GA_GELU_ERF 16
 #define GA_SILU 32
 
-// What follows the product in gemv_around, for output `c`.
+// What follows the product in gemv_around, for output `c` of the row whose
+// residual and gate are at `res` and `gat`.
 template <typename T>
 static __device__ __forceinline__ float
 around_output(float y, const T *bias, const T *residual, const T *gate,
-              const size_t c, const int flags) {
+              const size_t c, const size_t res, const size_t gat,
+              const int flags) {
   if (flags & GA_BIAS)
     y += static_cast<float>(bias[c]);
   if (flags & GA_GELU_ERF)
@@ -956,9 +958,9 @@ around_output(float y, const T *bias, const T *residual, const T *gate,
   if (flags & GA_SILU)
     y = y / (1.f + expf(-y));
   if (flags & GA_GATE)
-    y *= static_cast<float>(gate[c]);
+    y *= static_cast<float>(gate[gat]);
   if (flags & GA_RESIDUAL)
-    y += static_cast<float>(residual[c]);
+    y += static_cast<float>(residual[res]);
   return y;
 }
 
@@ -1081,8 +1083,116 @@ __device__ void gemv_around(const T *x, const W *w, const __half *ws,
   if (lane >= NPW || row0 + lane >= n)
     return;
   const int row = row0 + lane;
-  dst[row] = static_cast<T>(
-      around_output(acc[lane], bias, residual, gate, row, flags));
+  const float y =
+      around_output(acc[lane], bias, residual, gate, row, row, row, flags);
+  dst[row] = static_cast<T>(y);
+}
+
+// As gemv_around for `m` rows, through a dense weight. A block takes MT rows of
+// x: each warp normalizes one of them into shared memory, `[MT, k]` floats, then
+// takes NPW rows of w against all of them, a lane reading 16 bytes at a time.
+template <typename T>
+__device__ void gemm_around(const T *x, const T *w, const T *ln_w,
+                            const T *ln_b, const T *ada, const T *bias,
+                            const T *residual, const T *gate, T *dst,
+                            const int m, const int n, const int k,
+                            const size_t ada_stride, const int has_norm,
+                            const int flags, const float eps) {
+  constexpr int MT = 8;
+  constexpr int NPW = 2;
+  constexpr int N = Vec16<T>::N;
+  extern __shared__ __align__(16) float xs[];
+  const int lane = threadIdx.x % WARP_SIZE;
+  const int warp = threadIdx.x / WARP_SIZE;
+  const int m0 = blockIdx.y * MT;
+
+  if (warp < MT) {
+    const int r = m0 + warp;
+    float *xr = xs + warp * k;
+    float sum = 0.f;
+    for (int i = lane * N; i < k; i += WARP_SIZE * N) {
+      float v[N];
+#pragma unroll
+      for (int e = 0; e < N; ++e)
+        v[e] = 0.f;
+      if (r < m)
+        Vec16<T>::load(x + (size_t)r * k + i, v);
+#pragma unroll
+      for (int e = 0; e < N; ++e) {
+        xr[i + e] = v[e];
+        sum += v[e];
+      }
+    }
+    if (has_norm && r < m) {
+      const float mean = warp_reduce_sum(sum) / k;
+      float sum_sq = 0.f;
+      for (int i = lane * N; i < k; i += WARP_SIZE * N)
+#pragma unroll
+        for (int e = 0; e < N; ++e) {
+          const float v = xr[i + e] - mean;
+          sum_sq += v * v;
+        }
+      const float inv_std = rsqrtf(warp_reduce_sum(sum_sq) / k + eps);
+      const T *ar = ada + r * ada_stride;
+      for (int i = lane * N; i < k; i += WARP_SIZE * N) {
+        float a[N], b[N];
+        Vec16<T>::load(ln_w + i, a);
+        Vec16<T>::load(ln_b + i, b);
+#pragma unroll
+        for (int e = 0; e < N; ++e) {
+          float v = (xr[i + e] - mean) * inv_std * a[e] + b[e];
+          if (flags & GA_MODULATE)
+            v = v * (1.f + static_cast<float>(ar[k + i + e])) +
+                static_cast<float>(ar[i + e]);
+          xr[i + e] = v;
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  const int row0 = (blockIdx.x * (blockDim.x / WARP_SIZE) + warp) * NPW;
+  if (row0 >= n)
+    return;
+  float acc[NPW][MT];
+#pragma unroll
+  for (int c = 0; c < NPW; ++c)
+#pragma unroll
+    for (int r = 0; r < MT; ++r)
+      acc[c][r] = 0.f;
+  for (int i = lane * N; i < k; i += WARP_SIZE * N) {
+    float wf[NPW][N];
+#pragma unroll
+    for (int c = 0; c < NPW; ++c)
+      Vec16<T>::load(w + (size_t)min(row0 + c, n - 1) * k + i, wf[c]);
+#pragma unroll
+    for (int r = 0; r < MT; ++r)
+#pragma unroll
+      for (int e = 0; e < N; e += 4) {
+        float xf[4];
+        Vec16<float>::load(xs + r * k + i + e, xf);
+#pragma unroll
+        for (int c = 0; c < NPW; ++c)
+#pragma unroll
+          for (int f = 0; f < 4; ++f)
+            acc[c][r] += wf[c][e + f] * xf[f];
+      }
+  }
+  float y = 0.f;
+#pragma unroll
+  for (int c = 0; c < NPW; ++c)
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+      const float a = warp_reduce_sum(acc[c][r]);
+      y = lane == c * MT + r ? a : y;
+    }
+  const int c = row0 + lane / MT;
+  const size_t r = m0 + lane % MT;
+  if (lane >= NPW * MT || c >= n || r >= m)
+    return;
+  dst[r * n + c] = static_cast<T>(around_output(y, bias, residual, gate, c,
+                                                r * n + c, r * ada_stride + c,
+                                                flags));
 }
 
 // q8_0 weights, laid out as for matmul_q8, to a dense [n, k] matrix.
@@ -1132,6 +1242,17 @@ __device__ void dequant_q8(const int8_t *wq, const __half *ws, T *out,
   GEMV_AROUND_OP_R(TYPENAME, WEIGHT, FN_NAME, 2)                               \
   GEMV_AROUND_OP_R(TYPENAME, WEIGHT, FN_NAME, 4)
 
+#define GEMM_AROUND_OP(TYPENAME, FN_NAME)                                      \
+  extern "C" __global__ void FN_NAME(                                          \
+      const TYPENAME *x, const TYPENAME *w, const TYPENAME *ln_w,              \
+      const TYPENAME *ln_b, const TYPENAME *ada, const TYPENAME *bias,         \
+      const TYPENAME *residual, const TYPENAME *gate, TYPENAME *dst,           \
+      const int m, const int n, const int k, const size_t ada_stride,          \
+      const int has_norm, const int flags, const float eps) {                  \
+    gemm_around<TYPENAME>(x, w, ln_w, ln_b, ada, bias, residual, gate, dst, m, \
+                          n, k, ada_stride, has_norm, flags, eps);             \
+  }
+
 #define SOFTMAX_OP(TYPENAME, ACC_TYPENAME, FN_NAME)                            \
   extern "C" __global__ void FN_NAME(const TYPENAME *src, TYPENAME *dst,       \
                                      const int n_cols) {                       \
@@ -1179,6 +1300,7 @@ SOFTMAX_OP(__nv_bfloat16, float, softmax_bf16)
 SDPA_DECODE_OP(__nv_bfloat16, sdpa_decode_bf16)
 MATMUL_Q8_OP(__nv_bfloat16, matmul_q8_bf16, dequant_q8_bf16)
 GEMV_AROUND_OP(__nv_bfloat16, __nv_bfloat16, gemv_around_bf16)
+GEMM_AROUND_OP(__nv_bfloat16, gemm_around_bf16)
 GEMV_AROUND_OP(__nv_bfloat16, int8_t, gemv_around_q8_bf16)
 RMSNORM_OP(__nv_bfloat16, rmsnorm_bf16)
 LAYERNORM_OP(__nv_bfloat16, layernorm_bf16)
@@ -1193,6 +1315,7 @@ SOFTMAX_OP(__half, float, softmax_f16)
 SDPA_DECODE_OP(__half, sdpa_decode_f16)
 MATMUL_Q8_OP(__half, matmul_q8_f16, dequant_q8_f16)
 GEMV_AROUND_OP(__half, __half, gemv_around_f16)
+GEMM_AROUND_OP(__half, gemm_around_f16)
 GEMV_AROUND_OP(__half, int8_t, gemv_around_q8_f16)
 RMSNORM_OP(__half, rmsnorm_f16)
 LAYERNORM_OP(__half, layernorm_f16)
@@ -1209,6 +1332,7 @@ SOFTMAX_OP(float, float, softmax_f32)
 SDPA_DECODE_OP(float, sdpa_decode_f32)
 MATMUL_Q8_OP(float, matmul_q8_f32, dequant_q8_f32)
 GEMV_AROUND_OP(float, float, gemv_around_f32)
+GEMM_AROUND_OP(float, gemm_around_f32)
 GEMV_AROUND_OP(float, int8_t, gemv_around_q8_f32)
 SOFTMAX_OP(double, double, softmax_f64)
 RMSNORM_OP(float, rmsnorm_f32)

@@ -568,5 +568,6 @@ pub struct GemvAround<'a, S> {
     /// `(ada, offset)`: the output is scaled by `ada[r * ada_stride + offset + c]` before
     /// `residual` is added.
     pub gate: Option<(&'a S, usize)>,
+    /// 0 when one row of `ada` serves them all.
     pub ada_stride: usize,
 }
