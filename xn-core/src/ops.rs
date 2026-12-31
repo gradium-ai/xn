@@ -396,6 +396,56 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
         past: usize,
         scale: f32,
     ) -> Result<Option<Self>> {
+        if past >= k_cache.dim(1usize)? {
+            return Ok(None);
+        }
+        self.packed_decode((k_cache, v_cache), (cos, sin), (h, d), |dst, ks, vs, qkv, cs, dims| {
+            let ((cos, sin), (b, cap)) = (cs, dims);
+            B::qkv_sdpa_decode(dst, ks, vs, qkv, cos, sin, b, h, d, cap, past, scale)
+        })
+    }
+
+    /// [`Self::qkv_sdpa_decode`] at the position `past` holds on the device, one value, which
+    /// the caller keeps under the caches' capacity. A recorded launch replays at whatever
+    /// position it holds by then.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_sdpa_decode_at(
+        &self,
+        k_cache: &Self,
+        v_cache: &Self,
+        cos: &Self,
+        sin: &Self,
+        h: usize,
+        d: usize,
+        past: &Tensor<i64, B>,
+        scale: f32,
+    ) -> Result<Option<Self>> {
+        if past.elem_count() != 1 {
+            crate::bail!("qkv_sdpa_decode_at: one position, not {:?}", past.dims())
+        }
+        self.packed_decode((k_cache, v_cache), (cos, sin), (h, d), |dst, ks, vs, qkv, cs, dims| {
+            let ((cos, sin), (b, cap), past) = (cs, dims, past.storage()?);
+            B::qkv_sdpa_decode_at(dst, ks, vs, qkv, cos, sin, &*past, b, h, d, cap, scale)
+        })
+    }
+
+    /// Check the shapes of a packed decode step and hand its storages to `run`, with the batch
+    /// size and the caches' capacity.
+    #[allow(clippy::type_complexity)]
+    fn packed_decode(
+        &self,
+        (k_cache, v_cache): (&Self, &Self),
+        (cos, sin): (&Self, &Self),
+        (h, d): (usize, usize),
+        run: impl FnOnce(
+            &mut B::Storage<T>,
+            &mut B::Storage<T>,
+            &mut B::Storage<T>,
+            &B::Storage<T>,
+            (&B::Storage<T>, &B::Storage<T>),
+            (usize, usize),
+        ) -> Result<bool>,
+    ) -> Result<Option<Self>> {
         let (b, t, three_hd) = self.dims3()?;
         let (rows, half) = cos.dims2()?;
         let (kb, cache_cap, kh, kd) = k_cache.dims4()?;
@@ -406,7 +456,6 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
             || sin.dims() != cos.dims()
             || (kb, kh, kd) != (b, h, d)
             || v_cache.dims() != k_cache.dims()
-            || past >= cache_cap
         {
             return Ok(None);
         }
@@ -416,9 +465,7 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
             let mut ks = k_cache.storage_mut()?;
             let mut vs = v_cache.storage_mut()?;
             let (qkv, cos, sin) = (self.storage()?, cos.storage()?, sin.storage()?);
-            B::qkv_sdpa_decode(
-                &mut *dst, &mut *ks, &mut *vs, &*qkv, &*cos, &*sin, b, h, d, cache_cap, past, scale,
-            )?
+            run(&mut *dst, &mut *ks, &mut *vs, &*qkv, (&*cos, &*sin), (b, cache_cap))?
         };
         Ok(handled.then_some(out))
     }
@@ -571,6 +618,56 @@ impl<T: WithDTypeF, B: Backend> Tensor<T, B> {
         }
 
         self.sdpa_composed(k, v, mask, mask_rows, scale, b, hd)
+    }
+
+    /// Causal attention of the queries `self`, `[b, h, t, d]`, at the end of the `kv` positions of
+    /// `k` and `v`, `[b, h, kv, d]`: each attends to the last `context` positions up to and
+    /// including its own. Returns `[b, t, h * d]`, or `None` when the backend does not have it as
+    /// one pass.
+    #[tracing::instrument(name = "sdpa-window", skip_all)]
+    pub fn sdpa_window(
+        &self,
+        k: &crate::TensorView<T, B>,
+        v: &crate::TensorView<T, B>,
+        context: usize,
+        scale: f32,
+    ) -> Result<Option<Self>> {
+        let (b, h, t, d) = self.dims4()?;
+        let kv = k.dims().get(2).copied().unwrap_or(0);
+        if k.dims() != [b, h, kv, d] || v.dims() != k.dims() || kv < t || context == 0 {
+            crate::bail!(
+                "sdpa_window: k {:?} and v {:?} do not fit the query {:?} over {context} positions",
+                k.shape(),
+                v.shape(),
+                self.shape
+            )
+        }
+        let strides = k.strides();
+        if self.elem_count() == 0 || strides != v.strides() || strides[2..] != [d, 1] {
+            return Ok(None);
+        }
+        let out = unsafe { Tensor::alloc_uninit((b, t, h * d), self.device()) }?;
+        let handled = {
+            let mut dst = out.storage_mut()?;
+            let ((ks, k_off), (vs, v_off)) = (k.storage_and_offset()?, v.storage_and_offset()?);
+            let (k, v) = ((&*ks, k_off), (&*vs, v_off));
+            let strides = (strides[0], strides[1]);
+            B::sdpa_window(
+                &mut *dst,
+                &*self.storage()?,
+                k,
+                v,
+                strides,
+                b,
+                h,
+                t,
+                d,
+                kv,
+                context,
+                scale,
+            )?
+        };
+        Ok(handled.then_some(out))
     }
 
     /// How many rows of `kv` terms `mask` holds: 1 when shared by the batch, `b` when there is
