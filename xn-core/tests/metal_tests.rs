@@ -43,6 +43,37 @@ fn iota(n: usize) -> Vec<f32> {
 // -----------------------------------------------------------------------------
 
 #[test]
+fn threads_share_a_device() -> Result<()> {
+    // Regression test: a buffer was tagged with the open batch before the lock its command is
+    // recorded under was taken, so another thread submitting in between left the tag one batch
+    // short, and the host read the buffer, or recycled it, while the GPU still used it.
+    use xn::Backend;
+    let dev = dev();
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let dev = &dev;
+                s.spawn(move || -> Result<()> {
+                    let one = Tensor::from_vec(vec![1f32; 4096], 4096, dev)?;
+                    for i in 0..500 {
+                        let start = (t * 1000 + i) as f32;
+                        let mut x = Tensor::from_vec(vec![start; 4096], 4096, dev)?;
+                        for _ in 0..8 {
+                            x = x.add(&one)?;
+                            dev.flush_async();
+                        }
+                        let x = x.to_vec()?;
+                        assert!(x.iter().all(|&v| v == start + 8.0), "thread {t} pass {i}");
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        threads.into_iter().try_for_each(|t| t.join().expect("a thread panicked"))
+    })
+}
+
+#[test]
 fn drop_device_with_pending_batch() -> Result<()> {
     // Regression test: dropping the device while a batch is still recorded
     // but unsubmitted (results never read back, so nothing forced a flush)

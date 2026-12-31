@@ -633,10 +633,10 @@ impl Device {
         &self,
         pipeline: &metal::ComputePipelineState,
         name: &str,
-        mat: (&metal::BufferRef, u64),
-        vec: (&metal::BufferRef, u64),
-        out: &metal::BufferRef,
-        bias: Option<&metal::BufferRef>,
+        mat: (Buf<'_>, u64),
+        vec: (Buf<'_>, u64),
+        out: Buf<'_>,
+        bias: Option<Buf<'_>>,
         sizes: (i32, i32, i32),
         batch_strides: (u64, u64),
         grid: (u64, u64, u64),
@@ -644,11 +644,12 @@ impl Device {
     ) -> Result<()> {
         use std::ffi::c_void;
         let mut ctx = self.ctx.lock().unwrap();
+        let seq = self.open_seq(&ctx);
         let enc = self.compute_encoder(&mut ctx)?;
         enc.set_compute_pipeline_state(pipeline);
-        enc.set_buffer(0, Some(mat.0), mat.1);
-        enc.set_buffer(1, Some(vec.0), vec.1);
-        enc.set_buffer(2, Some(out), 0);
+        enc.set_buffer(0, Some(mat.0.used_in(seq)), mat.1);
+        enc.set_buffer(1, Some(vec.0.used_in(seq)), vec.1);
+        enc.set_buffer(2, Some(out.used_in(seq)), 0);
         let (in_size, out_size, ld) = sizes;
         enc.set_bytes(3, 4, &in_size as *const i32 as *const c_void);
         enc.set_bytes(4, 4, &out_size as *const i32 as *const c_void);
@@ -656,7 +657,7 @@ impl Device {
         enc.set_bytes(6, 8, &batch_strides.0 as *const u64 as *const c_void);
         enc.set_bytes(7, 8, &batch_strides.1 as *const u64 as *const c_void);
         if let Some(b) = bias {
-            enc.set_buffer(8, Some(b), 0);
+            enc.set_buffer(8, Some(b.used_in(seq)), 0);
         }
         enc.dispatch_thread_groups(
             metal::MTLSize::new(grid.0, grid.1, grid.2),
@@ -679,10 +680,10 @@ impl Device {
     fn dispatch_mlx_gemm(
         &self,
         pipeline: &metal::ComputePipelineState,
-        a: (&metal::BufferRef, u64),
-        b: (&metal::BufferRef, u64),
-        bias: Option<(&metal::BufferRef, &MlxGemmAddMMParams)>,
-        d: &metal::BufferRef,
+        a: (Buf<'_>, u64),
+        b: (Buf<'_>, u64),
+        bias: Option<(Buf<'_>, &MlxGemmAddMMParams)>,
+        d: Buf<'_>,
         params: &MlxGemmParams,
         batch: i32,
         batch_strides: &[isize; 3],
@@ -690,19 +691,20 @@ impl Device {
     ) -> Result<()> {
         use std::ffi::c_void;
         let mut ctx = self.ctx.lock().unwrap();
+        let seq = self.open_seq(&ctx);
         let enc = self.compute_encoder(&mut ctx)?;
         enc.set_compute_pipeline_state(pipeline);
-        enc.set_buffer(0, Some(a.0), a.1);
-        enc.set_buffer(1, Some(b.0), b.1);
+        enc.set_buffer(0, Some(a.0.used_in(seq)), a.1);
+        enc.set_buffer(1, Some(b.0.used_in(seq)), b.1);
         if let Some((c_buf, addmm)) = bias {
-            enc.set_buffer(2, Some(c_buf), 0);
+            enc.set_buffer(2, Some(c_buf.used_in(seq)), 0);
             enc.set_bytes(
                 5,
                 std::mem::size_of::<MlxGemmAddMMParams>() as u64,
                 addmm as *const MlxGemmAddMMParams as *const c_void,
             );
         }
-        enc.set_buffer(3, Some(d), 0);
+        enc.set_buffer(3, Some(d.used_in(seq)), 0);
         enc.set_bytes(
             4,
             std::mem::size_of::<MlxGemmParams>() as u64,
@@ -729,13 +731,7 @@ impl Device {
     }
 
     /// Record a single dispatch of `kernel` (1D threadgroup count).
-    fn dispatch(
-        &self,
-        kernel: &str,
-        buffers: &[&metal::BufferRef],
-        push: &Pc,
-        groups_x: u32,
-    ) -> Result<()> {
+    fn dispatch(&self, kernel: &str, buffers: &[Buf<'_>], push: &Pc, groups_x: u32) -> Result<()> {
         self.dispatch_nd(kernel, buffers, push, (groups_x, 1, 1))
     }
 
@@ -744,7 +740,7 @@ impl Device {
     fn dispatch_nd(
         &self,
         kernel: &str,
-        buffers: &[&metal::BufferRef],
+        buffers: &[Buf<'_>],
         push: &Pc,
         groups: (u32, u32, u32),
     ) -> Result<()> {
@@ -755,10 +751,11 @@ impl Device {
         let (pipeline, bindings, wg) = self.get_pipeline(kernel)?;
         assert_eq!(bindings as usize, buffers.len(), "kernel {kernel} binding count mismatch");
         let mut ctx = self.ctx.lock().unwrap();
+        let seq = self.open_seq(&ctx);
         let enc = self.compute_encoder(&mut ctx)?;
         enc.set_compute_pipeline_state(&pipeline);
         for (i, b) in buffers.iter().enumerate() {
-            enc.set_buffer(i as u64, Some(b), 0);
+            enc.set_buffer(i as u64, Some(b.used_in(seq)), 0);
         }
         let pc_bytes = push.as_slice();
         enc.set_bytes(
@@ -792,16 +789,12 @@ impl Device {
     /// Record a buffer-to-buffer copy of `bytes` into the current batch. The
     /// copy runs in a blit encoder; automatic hazard tracking orders it with
     /// the surrounding compute encoders.
-    fn record_copy(
-        &self,
-        dst: &metal::BufferRef,
-        src: &metal::BufferRef,
-        bytes: usize,
-    ) -> Result<()> {
+    fn record_copy(&self, dst: Buf<'_>, src: Buf<'_>, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         let mut ctx = self.ctx.lock().unwrap();
+        let seq = self.open_seq(&ctx);
         // Blits need their own encoder type: close the compute encoder first.
         if let Some(enc) = ctx.encoder.take() {
             enc.end_encoding();
@@ -809,7 +802,7 @@ impl Device {
         let cmd = self.command_buffer(&mut ctx)?.to_owned();
         autoreleasepool(|| {
             let blit = cmd.new_blit_command_encoder();
-            blit.copy_from_buffer(src, 0, dst, 0, bytes as u64);
+            blit.copy_from_buffer(src.used_in(seq), 0, dst.used_in(seq), 0, bytes as u64);
             blit.end_encoding();
         });
         ctx.n_dispatches += 1;
@@ -831,11 +824,12 @@ impl Device {
 
     /// Record a buffer fill with a repeated byte into the current batch (used
     /// for zero fills of any dtype, keeping the pipeline intact).
-    fn record_fill(&self, dst: &metal::BufferRef, value: u8, bytes: usize) -> Result<()> {
+    fn record_fill(&self, dst: Buf<'_>, value: u8, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         let mut ctx = self.ctx.lock().unwrap();
+        let seq = self.open_seq(&ctx);
         // Blits need their own encoder type: close the compute encoder first.
         if let Some(enc) = ctx.encoder.take() {
             enc.end_encoding();
@@ -843,7 +837,7 @@ impl Device {
         let cmd = self.command_buffer(&mut ctx)?.to_owned();
         autoreleasepool(|| {
             let blit = cmd.new_blit_command_encoder();
-            blit.fill_buffer(dst, metal::NSRange::new(0, bytes as u64), value);
+            blit.fill_buffer(dst.used_in(seq), metal::NSRange::new(0, bytes as u64), value);
             blit.end_encoding();
         });
         ctx.n_dispatches += 1;
@@ -853,6 +847,12 @@ impl Device {
             self.maybe_submit(&mut ctx)?;
         }
         Ok(())
+    }
+
+    /// Sequence number of the batch being recorded. Batches are submitted under the lock `ctx`
+    /// comes from, so it holds for as long as the lock does.
+    fn open_seq(&self, _ctx: &OpCtx) -> u64 {
+        self.cur_seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The current batch's command buffer, creating it if needed.
@@ -1141,6 +1141,24 @@ pub struct Storage<T: WithDType> {
 unsafe impl<T: WithDType> Send for Storage<T> {}
 unsafe impl<T: WithDType> Sync for Storage<T> {}
 
+/// A storage's buffer on its way into a GPU command.
+#[derive(Clone, Copy)]
+struct Buf<'a> {
+    buffer: &'a metal::BufferRef,
+    gpu_seq: &'a std::sync::atomic::AtomicU64,
+}
+
+impl<'a> Buf<'a> {
+    /// The buffer, tagged as used by batch `seq` so host accesses wait only for it. `seq` must be
+    /// the batch the command goes into, read under the same lock ([`Device::open_seq`]): a tag
+    /// taken earlier is one too low when another thread submits in between, and the host then
+    /// reads or recycles the buffer while the GPU still uses it.
+    fn used_in(self, seq: u64) -> &'a metal::BufferRef {
+        self.gpu_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+        self.buffer
+    }
+}
+
 impl<T: WithDType> Storage<T> {
     pub fn len(&self) -> usize {
         self.len
@@ -1149,12 +1167,9 @@ impl<T: WithDType> Storage<T> {
         self.len == 0
     }
 
-    /// The underlying buffer, for use in a recorded GPU command; tags the
-    /// storage with the current batch sequence so host accesses wait only for it.
-    fn buf(&self) -> &metal::BufferRef {
-        let seq = self.device.cur_seq.load(std::sync::atomic::Ordering::Relaxed);
-        self.gpu_seq.store(seq, std::sync::atomic::Ordering::Relaxed);
-        &self.buffer
+    /// The underlying buffer, for use in a recorded GPU command.
+    fn buf(&self) -> Buf<'_> {
+        Buf { buffer: &self.buffer, gpu_seq: &self.gpu_seq }
     }
 
     fn flush_if_used(&self, reason: &'static str) -> Result<()> {

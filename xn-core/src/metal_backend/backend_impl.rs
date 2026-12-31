@@ -377,7 +377,7 @@ impl crate::Backend for Device {
             .usize(dst_cs)
             .usize(lhs.1)
             .usize(rhs.1);
-        let buffers: [&metal::BufferRef; 3] = [dst.buf(), lhs.0.buf(), rhs.0.buf()];
+        let buffers: [Buf<'_>; 3] = [dst.buf(), lhs.0.buf(), rhs.0.buf()];
         if m == 1 {
             // Decode path: one simdgroup per output column, GEMV_NSG columns
             // per threadgroup, grid (ceil(n / GEMV_NSG), batch, 1).
