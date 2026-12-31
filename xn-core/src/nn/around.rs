@@ -53,8 +53,8 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
         if let Some(out) = residual.gated_residual(&ys, ada, offset)? {
             return Ok(out);
         }
-        let dim = ada.rank() - 1;
-        let gate = ada.narrow(dim, offset..offset + ys.dim(dim)?)?.contiguous()?;
+        let width = ys.dim(crate::D::Minus1)?;
+        let gate = ada.narrow(crate::D::Minus1, offset..offset + width)?.contiguous()?;
         residual.add(&gate.broadcast_mul(&ys)?)
     }
 
@@ -97,7 +97,7 @@ impl<T: WithDTypeF, B: Backend> Around<'_, T, B> {
             }
         }
         if last != k
-            || norm.is_some_and(|(w, ..)| w.elem_count() != k)
+            || norm.is_some_and(|(w, b, _)| w.elem_count() != k || b.elem_count() != k)
             || bias.is_some_and(|b| b.elem_count() != n)
             || self.residual.is_some_and(|r| row(r) != Some(n))
         {
