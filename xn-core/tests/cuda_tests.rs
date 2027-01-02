@@ -2242,6 +2242,132 @@ fn test_strided_copies_match_cpu() -> Result<()> {
     Ok(())
 }
 
+/// Attention from the packed projection in one pass, with the position on the host and on the
+/// device, against its two steps.
+fn check_qkv_sdpa_decode<T: xn::WithDTypeF>(tol: f32) -> Result<()> {
+    let dev = get_device();
+    let t = |seed: u32, len: usize| -> Vec<T> {
+        rand_vec(len, seed).into_iter().map(|v| T::from_f32(2.0 * v)).collect()
+    };
+    let (b, h, cap) = (2, 3, 1100);
+    for d in [32, 64, 128] {
+        let hd = h * d;
+        let scale = 1.0 / (d as f32).sqrt();
+        let qkv = Tensor::from_vec(t(1, b * 3 * hd), (b, 1, 3 * hd), &dev)?;
+        let cos = Tensor::from_vec(t(3, d / 2), (1, d / 2), &dev)?;
+        let sin = Tensor::from_vec(t(5, d / 2), (1, d / 2), &dev)?;
+        let cache = |seed| Tensor::from_vec(t(seed, b * cap * hd), (b, cap, h, d), &dev);
+        let host = |t: &Tensor<T, Device>| -> Result<Vec<f32>> {
+            Ok(t.to_vec()?.into_iter().map(|v| v.to_f32()).collect())
+        };
+        // Within a chunk of keys, at its edges and past it.
+        for past in [0, 1, 511, 1023, 1024, cap - 1] {
+            let (k, v) = (cache(7)?, cache(9)?);
+            let part = |i: usize| -> Result<Tensor<T, Device>> {
+                qkv.narrow(2, i * hd..(i + 1) * hd)?.contiguous()
+            };
+            let rope = |x: Tensor<T, Device>| x.reshape((b, h, 1, d))?.rope_i(&cos, &sin, 0);
+            let q = rope(part(0)?)?.reshape((b, 1, h, d))?;
+            k.slice_set(&rope(part(1)?)?.reshape((b, 1, h, d))?, 1usize, past)?;
+            v.slice_set(&part(2)?.reshape((b, 1, h, d))?, 1usize, past)?;
+            let (ks, vs) = (k.narrow(1, 0..past + 1)?, v.narrow(1, 0..past + 1)?);
+            let want = q.sdpa_decode(&ks, &vs, None, scale)?;
+            let at = Tensor::from_vec(vec![past as i64], 1, &dev)?;
+            for on_device in [false, true] {
+                let (k2, v2) = (cache(7)?, cache(9)?);
+                let got = if on_device {
+                    qkv.qkv_sdpa_decode_at(&k2, &v2, &cos, &sin, h, d, &at, scale)?
+                } else {
+                    qkv.qkv_sdpa_decode(&k2, &v2, &cos, &sin, h, d, past, scale)?
+                }
+                .unwrap();
+                assert_eq!(got.dims(), want.dims());
+                for (what, got, want) in [("out", &got, &want), ("k", &k2, &k), ("v", &v2, &v)] {
+                    let what = format!("{what} d={d} past={past} on_device={on_device}");
+                    assert_close(&host(got)?, &host(want)?, tol, &what);
+                }
+            }
+        }
+        // A full cache has no room for the position.
+        let full = Tensor::zeros((b, cap, h, d), &dev)?;
+        assert!(qkv.qkv_sdpa_decode(&full, &full, &cos, &sin, h, d, cap, scale)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_qkv_sdpa_decode_matches_its_steps() -> Result<()> {
+    check_qkv_sdpa_decode::<f32>(1e-4)?;
+    check_qkv_sdpa_decode::<half::bf16>(1.5e-2)?;
+    check_qkv_sdpa_decode::<half::f16>(5e-3)
+}
+
+/// Each query over its own window agrees with the masked product on the CPU, from a cache narrowed
+/// to its middle, with windows shorter and longer than what is there.
+#[test]
+fn test_sdpa_window_matches_cpu() -> Result<()> {
+    fn check<T: xn::WithDTypeF>(tol: f32) -> Result<()> {
+        let dev = Device::new(0)?;
+        for (b, h, d) in [(1, 8, 16), (2, 3, 64), (1, 2, 32)] {
+            for (t, kv, context) in
+                [(1, 1, 250), (16, 16, 250), (128, 377, 250), (5, 40, 7), (20, 2600, 1500)]
+            {
+                let cap = kv + 9;
+                let data = |n: usize, seed: usize| {
+                    let at = |i: usize| ((i * 7919 + seed) % 2003) as f32 / 1001.5 - 1.0;
+                    (0..n).map(at).collect::<Vec<_>>()
+                };
+                let mk =
+                    |n: usize, seed: usize| Tensor::from_vec(data(n, seed), n, &xn::CPU)?.to::<T>();
+                let q = mk(b * h * t * d, 3)?.reshape((b, h, t, d))?;
+                let k = mk(b * h * cap * d, 11)?.reshape((b, h, cap, d))?;
+                let v = mk(b * h * cap * d, 29)?.reshape((b, h, cap, d))?;
+                let on = |x: &Tensor<T, xn::CpuDevice>| {
+                    Tensor::from_vec(x.to_vec()?, x.shape().clone(), &dev)
+                };
+                let (gq, gk, gv) = (on(&q)?, on(&k)?, on(&v)?);
+                let window = 4..4 + kv;
+                let scale = 1.0 / (d as f32).sqrt();
+                let got = gq
+                    .sdpa_window(
+                        &gk.narrow(2, window.clone())?,
+                        &gv.narrow(2, window.clone())?,
+                        context,
+                        scale,
+                    )?
+                    .expect("the kernel takes these shapes");
+                assert_eq!(got.dims(), [b, t, h * d]);
+                let mask = (0..t * kv).map(|n| {
+                    let (i, j) = (n / kv + kv - t, n % kv);
+                    if j <= i && i < j + context { 0.0 } else { f32::NEG_INFINITY }
+                });
+                let mask = Tensor::from_vec(mask.collect(), (1, 1, t, kv), &xn::CPU)?;
+                let (q, k, v) = (q.to::<f32>()?, k.to::<f32>()?, v.to::<f32>()?);
+                let want = q
+                    .matmul_t(&k.narrow(2, window.clone())?)?
+                    .scale(scale)?
+                    .broadcast_add(&mask)?
+                    .softmax()?
+                    .matmul(&v.narrow(2, window)?)?
+                    .transpose(1, 2)?
+                    .contiguous()?;
+                let (got, want) = (got.to::<f32>()?.to_vec()?, want.to_vec()?);
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() <= tol,
+                        "{:?} {b}x{h}x{t}x{d} kv {kv} context {context} at {i}: {g} != {w}",
+                        T::DTYPE
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    check::<f32>(2e-6)?;
+    check::<half::f16>(2e-3)?;
+    check::<half::bf16>(1e-2)
+}
+
 #[test]
 fn test_q8_0_weights_match_cpu() -> Result<()> {
     use xn::cuda_backend::q8::Q8Tensor;

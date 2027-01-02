@@ -905,6 +905,76 @@ pub fn flash_attn<T: WithDType>(
     Ok(())
 }
 
+/// Whether the vectorized attention kernel, which reads 16 bytes at a time, takes these shapes.
+fn sdpa_whole_vectors<T>(h: usize, d: usize, kv_batch_stride: usize) -> bool {
+    let n = 16 / std::mem::size_of::<T>();
+    // A row of values is at most a warp's 32 slices.
+    d.is_multiple_of(n)
+        && d.is_power_of_two()
+        && d <= 32 * n
+        && (h * d).is_multiple_of(n)
+        && kv_batch_stride.is_multiple_of(n)
+}
+
+/// The number of positions before a decode step's.
+enum Past<'a> {
+    At(usize),
+    /// Read when the kernel runs, so that one recorded launch serves every position.
+    OnDevice(&'a Storage<i64>),
+}
+
+fn qkv_sdpa_decode<T: WithDTypeF>(
+    dst: &mut Storage<T>,
+    (k_cache, v_cache): (&mut Storage<T>, &mut Storage<T>),
+    qkv: &Storage<T>,
+    (cos, sin): (&Storage<T>, &Storage<T>),
+    past: Past<'_>,
+    [b, h, d, cap]: [usize; 4],
+    scale: f32,
+) -> Result<bool> {
+    let stride = cap * h * d;
+    if !matches!(T::DTYPE, DType::F32 | DType::F16 | DType::BF16)
+        || d > <Device as crate::Backend>::SDPA_MAX_HEAD_DIM
+        || cap > i32::MAX as usize
+        || !sdpa_whole_vectors::<T>(h, d, stride)
+    {
+        return Ok(false);
+    }
+    let kernel = format!("qkv_{}", kernel_name::<T>("sdpa_decode"));
+    let func = dst.device.get_func(&kernel, PTXModule::Reduce)?;
+    let cfg = LaunchConfig {
+        grid_dim: (h as u32, b as u32, 1),
+        block_dim: (512, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let (h, d) = (h as i32, d as i32);
+    let mut args = dst.device.stream.launch_builder(&func);
+    args.arg(&qkv.data);
+    args.arg(&cos.data);
+    args.arg(&sin.data);
+    args.arg(&mut k_cache.data);
+    args.arg(&mut v_cache.data);
+    args.arg(&mut dst.data);
+    // The kernel reads the position from the device when the one given is negative.
+    let at = match past {
+        Past::At(past) => {
+            args.arg(&qkv.data);
+            past as i32
+        }
+        Past::OnDevice(past) => {
+            args.arg(&past.data);
+            -1
+        }
+    };
+    args.arg(&h);
+    args.arg(&d);
+    args.arg(&at);
+    args.arg(&stride);
+    args.arg(&scale);
+    unsafe { args.launch(cfg) }?;
+    Ok(true)
+}
+
 impl crate::Backend for Device {
     const FUSED_SDPA_DECODE: bool = true;
     /// The kernel's query buffer in shared memory.
@@ -972,6 +1042,42 @@ impl crate::Backend for Device {
         Ok(true)
     }
 
+    fn qkv_sdpa_decode<T: WithDTypeF>(
+        dst: &mut Storage<T>,
+        k_cache: &mut Storage<T>,
+        v_cache: &mut Storage<T>,
+        qkv: &Storage<T>,
+        cos: &Storage<T>,
+        sin: &Storage<T>,
+        b: usize,
+        h: usize,
+        d: usize,
+        cache_cap: usize,
+        past: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        let caches = (k_cache, v_cache);
+        qkv_sdpa_decode(dst, caches, qkv, (cos, sin), Past::At(past), [b, h, d, cache_cap], scale)
+    }
+
+    fn qkv_sdpa_decode_at<T: WithDTypeF>(
+        dst: &mut Storage<T>,
+        k_cache: &mut Storage<T>,
+        v_cache: &mut Storage<T>,
+        qkv: &Storage<T>,
+        cos: &Storage<T>,
+        sin: &Storage<T>,
+        past: &Storage<i64>,
+        b: usize,
+        h: usize,
+        d: usize,
+        cache_cap: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        let (caches, past) = ((k_cache, v_cache), Past::OnDevice(past));
+        qkv_sdpa_decode(dst, caches, qkv, (cos, sin), past, [b, h, d, cache_cap], scale)
+    }
+
     fn sdpa_decode<T: WithDTypeF>(
         dst: &mut Self::Storage<T>,
         q: (&Self::Storage<T>, usize),
@@ -988,17 +1094,9 @@ impl crate::Backend for Device {
         if d > Self::SDPA_MAX_HEAD_DIM {
             crate::bail!("sdpa_decode: head dim {d} exceeds {}", Self::SDPA_MAX_HEAD_DIM)
         }
-        // The vectorized kernel reads 16 bytes at a time, from rows that must start 16-byte
-        // aligned (allocations are) and hold whole vectors.
-        let size = std::mem::size_of::<T>();
-        let n = 16 / size;
-        let aligned = |off: usize| (off * size).is_multiple_of(16);
-        let vec = d.is_multiple_of(n)
-            && 512usize.is_multiple_of(d)
-            && (h * d).is_multiple_of(n)
-            && kv_batch_stride.is_multiple_of(n)
-            && aligned(k.1)
-            && aligned(v.1);
+        // The vectorized kernel's rows must start 16-byte aligned, as allocations are.
+        let aligned = |off: usize| (off * std::mem::size_of::<T>()).is_multiple_of(16);
+        let vec = sdpa_whole_vectors::<T>(h, d, kv_batch_stride) && aligned(k.1) && aligned(v.1);
         let mut kname = kernel_name::<T>("sdpa_decode");
         if vec {
             kname.push_str("_vec");
@@ -1033,6 +1131,58 @@ impl crate::Backend for Device {
         launch_args.arg(&scale);
         unsafe { launch_args.launch(cfg) }?;
         Ok(())
+    }
+
+    fn sdpa_window<T: WithDTypeF>(
+        dst: &mut Storage<T>,
+        q: &Storage<T>,
+        k: (&Storage<T>, usize),
+        v: (&Storage<T>, usize),
+        strides: (usize, usize),
+        b: usize,
+        h: usize,
+        t: usize,
+        d: usize,
+        kv: usize,
+        context: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        // The widest head and the queries of a block; must match the kernel.
+        const MAX_HEAD_DIM: usize = 64;
+        let rows = 2 * std::mem::size_of::<T>();
+        // Rows are read 16 bytes at a time, and start as aligned as the first one.
+        let whole = |n: usize| (n * std::mem::size_of::<T>()).is_multiple_of(16);
+        if !matches!(T::DTYPE, DType::F32 | DType::F16 | DType::BF16)
+            || d > MAX_HEAD_DIM
+            || !d.is_power_of_two()
+            || ![d, k.1, v.1, strides.0, strides.1].into_iter().all(whole)
+            || [t, h, b].into_iter().any(|n| n > u16::MAX as usize)
+            || kv > i32::MAX as usize
+        {
+            return Ok(false);
+        }
+        let kernel = format!("{}_window", kernel_name::<T>("sdpa_decode"));
+        let func = dst.device.get_func(&kernel, PTXModule::Reduce)?;
+        let cfg = LaunchConfig {
+            grid_dim: (t.div_ceil(rows) as u32, h as u32, b as u32),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (k, v) = (k.0.data.slice(k.1..), v.0.data.slice(v.1..));
+        let dims = [h, t, d, kv, context.min(kv)].map(|n| n as i32);
+        let mut args = dst.device.stream.launch_builder(&func);
+        args.arg(&q.data);
+        args.arg(&k);
+        args.arg(&v);
+        args.arg(&mut dst.data);
+        for n in &dims {
+            args.arg(n);
+        }
+        args.arg(&strides.0);
+        args.arg(&strides.1);
+        args.arg(&scale);
+        unsafe { args.launch(cfg) }?;
+        Ok(true)
     }
 
     type Storage<T: WithDType> = Storage<T>;

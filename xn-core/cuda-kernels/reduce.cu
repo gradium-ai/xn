@@ -712,118 +712,259 @@ template <> struct Vec16<__nv_bfloat16> {
 };
 #endif
 
-// As sdpa_decode, reading keys and values 16 bytes at a time: a key row per
-// thread for the scores, and for the weighted sum a 16-byte slice of a value
-// row per thread, `d / N` threads to a row. Needs `d` a multiple of N dividing
-// SDPA_THREADS, and rows aligned to 16 bytes.
-template <typename T>
-__device__ void sdpa_decode_vec(const T *q, const T *k, const T *v,
-                                const T *mask, T *dst, const int h,
-                                const int d, const int kv,
-                                const size_t kv_batch_stride,
-                                const size_t mask_batch_stride,
-                                const int has_mask, const float scale) {
-  constexpr int N = Vec16<T>::N;
-  __shared__ float qs[SDPA_MAX_D];
-  __shared__ float scores[SDPA_CHUNK];
-  __shared__ float red[SDPA_THREADS / WARP_SIZE];
-  __shared__ float accs[SDPA_THREADS * N];
-  const int hh = blockIdx.x;
-  const int bi = blockIdx.y;
-  const int tid = threadIdx.x;
-  const size_t hd = (size_t)h * d;
-  const T *kb = k + bi * kv_batch_stride + (size_t)hh * d;
-  const T *vb = v + bi * kv_batch_stride + (size_t)hh * d;
-  const T *mrow = has_mask ? mask + bi * mask_batch_stride : nullptr;
-  for (int i = tid; i < d; i += SDPA_THREADS)
-    qs[i] = static_cast<float>(q[bi * hd + (size_t)hh * d + i]) * scale;
-  __syncthreads();
+// The keys a query attends to, `lo..hi`.
+struct Window {
+  int lo, hi;
+};
 
+// MT queries of a head against the same `kv` rows of keys and values, `stride`
+// apart, each row read once for all of them, 16 bytes at a time: a key row per
+// thread for the scores, and for the weighted sum a 16-byte slice of a value
+// row per thread, `d / N` threads to a row, so that whole rows fit in a warp.
+// Runs on SDPA_THREADS threads, with `d` a power of two of at most 32 * N and
+// rows aligned to 16 bytes. `qs` holds the scaled queries, `[MT, d]`, in shared
+// memory and aligned to 16 bytes, and the outputs go to `out`, `out_stride`
+// apart. Otherwise as sdpa_decode. SCRATCH holds MT * SDPA_CHUNK scores, then d
+// sums of every warp for each query.
+template <typename T, int MT, int SCRATCH>
+__device__ void sdpa_rows(const float *qs, const T *kb, const T *vb,
+                          const size_t stride, const T *mrow,
+                          const Window *win, T *out, const size_t out_stride,
+                          const int m, const int d, const int kv) {
+  constexpr int N = Vec16<T>::N;
+  constexpr int WARPS = SDPA_THREADS / WARP_SIZE;
+  // Overlaps the loads of a lone query; several leave no registers for it.
+  constexpr int UNROLL = MT == 1 ? 4 : 1;
+  __shared__ float scratch[SCRATCH];
+  __shared__ float red[MT][WARPS];
+  const int tid = threadIdx.x;
+  const int warp = tid / WARP_SIZE;
+  const int lane = tid % WARP_SIZE;
   const int slots = d / N;
   const int groups = SDPA_THREADS / slots;
   const int g = tid / slots;
   const int sl = tid % slots;
-  float acc[N];
+
+  float acc[MT][N], top[MT], l[MT];
 #pragma unroll
-  for (int e = 0; e < N; ++e)
-    acc[e] = 0.f;
-  float m = -INFINITY, l = 0.f;
+  for (int r = 0; r < MT; ++r) {
+#pragma unroll
+    for (int e = 0; e < N; ++e)
+      acc[r][e] = 0.f;
+    top[r] = -INFINITY;
+    l[r] = 0.f;
+  }
   for (int c0 = 0; c0 < kv; c0 += SDPA_CHUNK) {
     const int n = min(SDPA_CHUNK, kv - c0);
-    float cmax = -INFINITY;
-    for (int j = tid; j < n; j += SDPA_THREADS) {
-      float s = has_mask ? static_cast<float>(mrow[c0 + j]) : 0.f;
-      if (s != -INFINITY) {
-        const T *kr = kb + (size_t)(c0 + j) * hd;
-        float dot = 0.f;
-        for (int e0 = 0; e0 < d; e0 += N) {
-          float kf[N];
-          Vec16<T>::load(kr + e0, kf);
+    float x[MT];
 #pragma unroll
-          for (int e = 0; e < N; ++e)
-            dot += qs[e0 + e] * kf[e];
-        }
-        s += dot;
+    for (int r = 0; r < MT; ++r)
+      x[r] = -INFINITY;
+    for (int j = tid; j < n; j += SDPA_THREADS) {
+      const T *kr = kb + (size_t)(c0 + j) * stride;
+      float dot[MT];
+#pragma unroll
+      for (int r = 0; r < MT; ++r)
+        dot[r] = 0.f;
+#pragma unroll UNROLL
+      for (int e0 = 0; e0 < d; e0 += N) {
+        float kf[N];
+        Vec16<T>::load(kr + e0, kf);
+#pragma unroll
+        for (int r = 0; r < MT; ++r)
+#pragma unroll
+          for (int e = 0; e < N; e += 4) {
+            float qf[4];
+            Vec16<float>::load(qs + r * d + e0 + e, qf);
+#pragma unroll
+            for (int f = 0; f < 4; ++f)
+              dot[r] += qf[f] * kf[e + f];
+          }
       }
-      scores[j] = s;
-      cmax = fmaxf(cmax, s);
-    }
-    cmax = block_reduce_max_all(cmax, red);
-    const float m_new = fmaxf(m, cmax);
-    if (m_new == -INFINITY)
-      continue;
-    const float corr = expf(m - m_new);
-    float csum = 0.f;
-    for (int j = tid; j < n; j += SDPA_THREADS) {
-      const float p = expf(scores[j] - m_new);
-      scores[j] = p;
-      csum += p;
-    }
-    csum = block_reduce_sum_all(csum, red);
-    l = l * corr + csum;
-    float a[N];
+      const float add = mrow ? static_cast<float>(mrow[c0 + j]) : 0.f;
 #pragma unroll
-    for (int e = 0; e < N; ++e)
-      a[e] = 0.f;
+      for (int r = 0; r < MT; ++r) {
+        const bool seen = c0 + j >= win[r].lo && c0 + j < win[r].hi;
+        const float s = seen && add != -INFINITY ? dot[r] + add : -INFINITY;
+        scratch[r * SDPA_CHUNK + j] = s;
+        x[r] = fmaxf(x[r], s);
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+      x[r] = warp_reduce_max(x[r]);
+      if (lane == 0)
+        red[r][warp] = x[r];
+    }
+    __syncthreads();
+    float corr[MT];
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+      float t = top[r];
+#pragma unroll
+      for (int w = 0; w < WARPS; ++w)
+        t = fmaxf(t, red[r][w]);
+      // A chunk without a key to see changes nothing.
+      corr[r] = t == -INFINITY ? 0.f : expf(top[r] - t);
+      top[r] = t;
+      x[r] = 0.f;
+    }
+    __syncthreads();
+    for (int j = tid; j < n; j += SDPA_THREADS)
+#pragma unroll
+      for (int r = 0; r < MT; ++r) {
+        const float s = scratch[r * SDPA_CHUNK + j];
+        const float p = s == -INFINITY ? 0.f : expf(s - top[r]);
+        scratch[r * SDPA_CHUNK + j] = p;
+        x[r] += p;
+      }
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+      x[r] = warp_reduce_sum(x[r]);
+      if (lane == 0)
+        red[r][warp] = x[r];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < MT; ++r) {
+      l[r] *= corr[r];
+#pragma unroll
+      for (int w = 0; w < WARPS; ++w)
+        l[r] += red[r][w];
+#pragma unroll
+      for (int e = 0; e < N; ++e)
+        acc[r][e] *= corr[r];
+    }
+#pragma unroll UNROLL
     for (int j = g; j < n; j += groups) {
-      const float p = scores[j];
-      if (p != 0.f) {
-        float vf[N];
-        Vec16<T>::load(vb + (size_t)(c0 + j) * hd + sl * N, vf);
+      float vf[N];
+      Vec16<T>::load(vb + (size_t)(c0 + j) * stride + sl * N, vf);
+#pragma unroll
+      for (int r = 0; r < MT; ++r) {
+        const float p = scratch[r * SDPA_CHUNK + j];
+        // What a masked row holds may not be a number.
 #pragma unroll
         for (int e = 0; e < N; ++e)
-          a[e] += p * vf[e];
+          acc[r][e] += mrow && p == 0.f ? 0.f : p * vf[e];
       }
     }
-#pragma unroll
-    for (int e = 0; e < N; ++e)
-      acc[e] = acc[e] * corr + a[e];
-    m = m_new;
     __syncthreads();
   }
-  // Sum the groups' partial rows: first `parts` interleaved sets of groups at
-  // once, then the parts.
+  // Sum the rows of a warp, then the warps.
+  for (int step = slots; step < WARP_SIZE; step *= 2)
 #pragma unroll
-  for (int e = 0; e < N; ++e)
-    accs[g * d + sl * N + e] = acc[e];
+    for (int r = 0; r < MT; ++r)
+#pragma unroll
+      for (int e = 0; e < N; ++e)
+        acc[r][e] += __shfl_xor_sync(0xffffffff, acc[r][e], step);
+  if (lane < slots)
+#pragma unroll
+    for (int r = 0; r < MT; ++r)
+#pragma unroll
+      for (int e = 0; e < N; ++e)
+        scratch[(r * WARPS + warp) * d + lane * N + e] = acc[r][e];
   __syncthreads();
-  const int parts = SDPA_THREADS / d;
-  {
-    const int dim = tid % d;
-    const int part = tid / d;
+  for (int o = tid; o < m * d; o += SDPA_THREADS) {
+    const int r = o / d;
+    const int i = o % d;
     float a = 0.f;
-    for (int gg = part; gg < groups; gg += parts)
-      a += accs[gg * d + dim];
-    scores[part * d + dim] = a;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w)
+      a += scratch[(r * WARPS + w) * d + i];
+    float norm = 0.f;
+#pragma unroll
+    for (int f = 0; f < MT; ++f)
+      norm = f == r ? l[f] : norm;
+    out[r * out_stride + i] = static_cast<T>(norm > 0.f ? a / norm : 0.f);
+  }
+}
+
+// As sdpa_decode, one block per (head, batch entry).
+template <typename T>
+__device__ void sdpa_decode_vec(const float *qs, const T *k, const T *v,
+                                const T *mask, T *dst, const int h,
+                                const int d, const int kv,
+                                const size_t kv_batch_stride,
+                                const size_t mask_batch_stride,
+                                const int has_mask) {
+  const size_t hd = (size_t)h * d;
+  const size_t head = (size_t)blockIdx.x * d;
+  const size_t row0 = blockIdx.y * kv_batch_stride + head;
+  const Window all = {0, kv};
+  sdpa_rows<T, 1, 4096>(
+      qs, k + row0, v + row0, hd,
+      has_mask ? mask + blockIdx.y * mask_batch_stride : nullptr, &all,
+      dst + blockIdx.y * hd + head, d, 1, d, kv);
+}
+
+#define SDPA_WINDOW_MAX_D 64
+
+// Causal attention for `t` queries at the end of `kv` positions, each over the
+// last `context` positions up to its own, see `Backend::sdpa_window`. A block
+// takes MT neighbouring queries of a (batch entry, head), whose windows are
+// almost the same rows: as many as a thread has registers for.
+template <typename T>
+__device__ void sdpa_window(const T *q, const T *k, const T *v, T *dst,
+                            const int h, const int t, const int d,
+                            const int kv, const int context,
+                            const size_t batch_stride, const size_t head_stride,
+                            const float scale) {
+  constexpr int MT = 32 / Vec16<T>::N;
+  __shared__ __align__(16) float qs[MT * SDPA_WINDOW_MAX_D];
+  const int i0 = blockIdx.x * MT;
+  const int hh = blockIdx.y;
+  const size_t bi = blockIdx.z;
+  const int m = min(MT, t - i0);
+  const T *qr = q + ((bi * h + hh) * t + i0) * d;
+  for (int i = threadIdx.x; i < MT * d; i += SDPA_THREADS)
+    qs[i] = i < m * d ? static_cast<float>(qr[i]) * scale : 0.f;
+  __syncthreads();
+  const int end = kv - t + i0 + 1;
+  const int start = max(0, end - context);
+  Window win[MT];
+#pragma unroll
+  for (int r = 0; r < MT; ++r) {
+    win[r].lo = max(0, end + r - context) - start;
+    win[r].hi = r < m ? end + r - start : 0;
+  }
+  const size_t row0 = bi * batch_stride + hh * head_stride + (size_t)start * d;
+  sdpa_rows<T, MT, MT * SDPA_CHUNK>(
+      qs, k + row0, v + row0, d, nullptr, win,
+      dst + ((bi * t + i0) * h + hh) * d, (size_t)h * d, m, d,
+      end + m - 1 - start);
+}
+
+// A decode step's attention from the packed projection, `[b, 3 * h * d]`: the
+// block of a head rotates its query and key as `ropei` does, writes its key and
+// value into the caches at `past`, then attends up to and including them.
+template <typename T>
+__device__ void qkv_sdpa_decode(const T *qkv, const T *cos, const T *sin, T *k,
+                                T *v, T *dst, const int h, const int d,
+                                const int past, const size_t kv_batch_stride,
+                                const float scale) {
+  __shared__ __align__(16) float qs[SDPA_MAX_D];
+  const size_t hd = (size_t)h * d;
+  const T *src = qkv + blockIdx.y * 3 * hd + (size_t)blockIdx.x * d;
+  const size_t at = blockIdx.y * kv_batch_stride + past * hd +
+                    (size_t)blockIdx.x * d;
+  const int i = 2 * threadIdx.x;
+  if (i < d) {
+    const float c = static_cast<float>(cos[i / 2]);
+    const float s = static_cast<float>(sin[i / 2]);
+    const float qa = static_cast<float>(src[i]);
+    const float qb = static_cast<float>(src[i + 1]);
+    const float ka = static_cast<float>(src[hd + i]);
+    const float kb = static_cast<float>(src[hd + i + 1]);
+    qs[i] = (qa * c - qb * s) * scale;
+    qs[i + 1] = (qa * s + qb * c) * scale;
+    k[at + i] = static_cast<T>(ka * c - kb * s);
+    k[at + i + 1] = static_cast<T>(ka * s + kb * c);
+    v[at + i] = src[2 * hd + i];
+    v[at + i + 1] = src[2 * hd + i + 1];
   }
   __syncthreads();
-  if (tid < d) {
-    float a = 0.f;
-    for (int part = 0; part < parts; ++part)
-      a += scores[part * d + tid];
-    dst[bi * hd + (size_t)hh * d + tid] =
-        static_cast<T>(l > 0.f ? a / l : 0.f);
-  }
+  sdpa_decode_vec<T>(qs, k, v, nullptr, dst, h, d, past + 1, kv_batch_stride, 0,
+                     0);
 }
 
 #define SDPA_DECODE_OP(TYPENAME, FN_NAME)                                      \
@@ -840,8 +981,30 @@ __device__ void sdpa_decode_vec(const T *q, const T *k, const T *v,
       const TYPENAME *mask, TYPENAME *dst, const int h, const int d,           \
       const int kv, const size_t kv_batch_stride,                              \
       const size_t mask_batch_stride, const int has_mask, const float scale) { \
-    sdpa_decode_vec<TYPENAME>(q, k, v, mask, dst, h, d, kv, kv_batch_stride,   \
-                              mask_batch_stride, has_mask, scale);             \
+    __shared__ __align__(16) float qs[SDPA_MAX_D];                             \
+    const size_t row = (blockIdx.y * (size_t)h + blockIdx.x) * d;              \
+    for (int i = threadIdx.x; i < d; i += SDPA_THREADS)                        \
+      qs[i] = static_cast<float>(q[row + i]) * scale;                          \
+    __syncthreads();                                                           \
+    sdpa_decode_vec<TYPENAME>(qs, k, v, mask, dst, h, d, kv, kv_batch_stride,  \
+                              mask_batch_stride, has_mask);                    \
+  }                                                                            \
+  extern "C" __global__ void FN_NAME##_window(                                 \
+      const TYPENAME *q, const TYPENAME *k, const TYPENAME *v, TYPENAME *dst,  \
+      const int h, const int t, const int d, const int kv, const int context,  \
+      const size_t batch_stride, const size_t head_stride,                     \
+      const float scale) {                                                     \
+    sdpa_window<TYPENAME>(q, k, v, dst, h, t, d, kv, context, batch_stride,    \
+                          head_stride, scale);                                 \
+  }                                                                            \
+  extern "C" __global__ void qkv_##FN_NAME(                                    \
+      const TYPENAME *qkv, const TYPENAME *cos, const TYPENAME *sin,           \
+      TYPENAME *k, TYPENAME *v, TYPENAME *dst, const int64_t *pos,             \
+      const int h, const int d, const int past, const size_t kv_batch_stride,  \
+      const float scale) {                                                     \
+    qkv_sdpa_decode<TYPENAME>(qkv, cos, sin, k, v, dst, h, d,                  \
+                              past < 0 ? (int)*pos : past, kv_batch_stride,    \
+                              scale);                                          \
   }
 
 // y = x @ w^T for the m <= MT rows of x, with w in q8_0: int8 quants row-major

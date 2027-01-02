@@ -514,6 +514,29 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         Ok(false)
     }
 
+    /// Optional causal attention of `t` queries at the end of `kv` positions, each over the last
+    /// `context` positions up to and including its own.
+    ///   `q[((bi * h + hh) * t + j) * d + i]`
+    ///   `k[k_off + bi * strides.0 + hh * strides.1 + j * d + i]` (same for `v`)
+    /// `dst` is contiguous `(b, t, h * d)`.
+    #[allow(clippy::too_many_arguments)]
+    fn sdpa_window<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _q: &Self::Storage<T>,
+        _k: (&Self::Storage<T>, usize),
+        _v: (&Self::Storage<T>, usize),
+        _strides: (usize, usize),
+        _b: usize,
+        _h: usize,
+        _t: usize,
+        _d: usize,
+        _kv: usize,
+        _context: usize,
+        _scale: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Optional [`Backend::qkv_rope_cache`] for one position (`t == 1`, `bhtd == false`) fused
     /// with [`Backend::sdpa_decode`] over the `past` positions before it and itself. `dst` is
     /// `[b, h * d]`.
@@ -530,6 +553,26 @@ pub trait Backend: Sized + Clone + 'static + ThreadSafe + std::fmt::Debug {
         _d: usize,
         _cache_cap: usize,
         _past: usize,
+        _scale: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// [`Backend::qkv_sdpa_decode`] with `past`, one value, on the device: nothing about the
+    /// launch depends on the position, so a recorded one can be replayed at another.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv_sdpa_decode_at<T: crate::WithDTypeF>(
+        _dst: &mut Self::Storage<T>,
+        _k_cache: &mut Self::Storage<T>,
+        _v_cache: &mut Self::Storage<T>,
+        _qkv: &Self::Storage<T>,
+        _cos: &Self::Storage<T>,
+        _sin: &Self::Storage<T>,
+        _past: &Self::Storage<i64>,
+        _b: usize,
+        _h: usize,
+        _d: usize,
+        _cache_cap: usize,
         _scale: f32,
     ) -> Result<bool> {
         Ok(false)
